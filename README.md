@@ -9,6 +9,7 @@ An experimental, clean-room, 64-bit engine for *Sid Meier's Civilization IV: Bey
 that runs on the original game's assets. Game assets and installers are not bundled:
 you need your own installed copy (3.19, Steam, GOG or disc). The `gamecore` submodule
 does include Firaxis SDK source under separate terms; see [distribution and licensing](#distribution-and-licensing).
+See [Clean room](CONTRIBUTING.md#clean-room) for the sources and methods the project accepts.
 
 The game's own game core (`CvGameCoreDLL`, from the SDK Firaxis released, rebuilt as 64-bit)
 and its Python scripts run as they are; openciv4 does the rest: the map, the interface, the

@@ -55,6 +55,29 @@ and artwork remain subject to their applicable licenses. If prohibited game file
 are ever found in history, removing them only from the current tree would leave
 earlier copies reachable through branches/tags; remediation must cover those copies too.
 
+## Retrospective clean-room review
+
+The review covered the engine changes through `73de8bb` relative to upstream
+`8b7d855`, and the fork changes in the SDK checkout at `22f0b1a`. The review
+looked at the committed diffs, commit messages, and existing validation notes for
+references to executable inspection or findings derived from it.
+
+* The Linux port uses the released SDK source and headers, build and dependency
+  interfaces, and documented local asset and mod layouts.
+* PitBoss implements an OpenCiv4 client/server protocol. Its documented evidence
+  covers SDK gameplay calls and checksums, synthetic test fixtures, and runs of
+  OpenCiv4 clients and servers. The event feed is generated from OpenCiv4 server
+  state.
+* The save changes in the fork handle Windows mod path separators and report
+  errors from the Linux MD5 implementation. The save layout and checksum
+  algorithm predate these changes.
+
+The reviewed fork changes contained no identified evidence of original executable
+inspection. Git history and validation notes cannot establish which tools every
+past contributor or agent used. Any upstream pull request should list its
+specific sources and observations, and the author should attest to the methods
+used before checking the clean-room box.
+
 ## Checks for future changes
 
 ```sh
