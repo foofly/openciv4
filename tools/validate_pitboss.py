@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -201,7 +202,7 @@ size=WORLDSIZE_DUEL
             events = read_events()
             assert len({e["game_id"] for e in events}) == 1
             assert sum(e["type"] == "server_ready" for e in events) == 3
-            event_path.rename(out / "events.jsonl")
+            shutil.move(event_path, out / "events.jsonl")
             event_path.mkdir()
             server = start("unusable_event_path")
             passed("unusable_event_path_client", client("unusable_event_path_client", 0, 1))
