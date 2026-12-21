@@ -322,7 +322,11 @@ namespace oc4::host
 								else if (std::swscanf(key->text.c_str(), L"%f , %f", &distance, &value) == 2 && distance > 0)
 								{
 									if (!morph)
+									{
+										if (first)
+											m_snapshot.farGroundFrom = distance;
 										m_snapshot.globeDistance = distance;
+									}
 									else if (first)
 										m_snapshot.globeMorphFrom = distance;
 								}
@@ -330,8 +334,11 @@ namespace oc4::host
 							}
 						continue;
 					}
-					if (const XmlNode* value = name && name->text == L"GLOBE_SKY_HEIGHT" ? fader->firstChildElement("Value") : nullptr)
-						std::swscanf(value->text.c_str(), L"%f", &m_snapshot.cloudHeight);
+					const std::pair<const wchar_t*, float*> single[] = { { L"GLOBE_SKY_HEIGHT", &m_snapshot.cloudHeight }, { L"GLOBE_CAP_RADIUS", &m_snapshot.capRadius },
+						{ L"GLOBE_CAP_BIAS", &m_snapshot.capBias }, { L"GLOBE_NIGHTSKY_SCALE", &m_snapshot.nightSkyScale } };
+					for (const auto& [tag, to] : single)
+						if (const XmlNode* value = name && name->text == tag ? fader->firstChildElement("Value") : nullptr)
+							std::swscanf(value->text.c_str(), L"%f", to);
 					const auto target = name ? std::ranges::find(wanted, name->text, [](const auto& w) { return std::wstring_view(w.first); }) : std::end(wanted);
 					if (target == std::end(wanted))
 						continue;
@@ -1706,6 +1713,8 @@ namespace oc4::host
 			v.peak = plot->isPeak();
 			v.riverSouth = plot->isNOfRiver();
 			v.riverEast = plot->isWOfRiver();
+			v.riverSouthFlow = int8_t(v.riverSouth ? plot->getRiverWEDirection() : -1);
+			v.riverEastFlow = int8_t(v.riverEast ? plot->getRiverNSDirection() : -1);
 			v.revealed = active == NO_TEAM || plot->isRevealed(active, false);
 			v.visible = active == NO_TEAM || plot->isVisible(active, false);
 			v.cityWorkable = cityWorkable[size_t(plot->getX()) + size_t(plot->getY()) * size_t(s.width)];
