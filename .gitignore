@@ -6,6 +6,7 @@
 /external/
 /mods/
 /civ4/
+*.pyc
 __pycache__/
 
 # Local game data, captures, installers and packaged binaries.

@@ -22,6 +22,10 @@ namespace oc4::host
 		Dl_info info{};
 		if (!dladdr(reinterpret_cast<const void*>(&DLLPublishToPython), &info) || !info.dli_fname)
 			throw std::runtime_error("cannot locate the game core");
+		// (a mod's own core, lib<core> in its Assets, is put first in the library path by main)
+		std::error_code ec;
+		if (modAssets && !std::filesystem::equivalent(std::filesystem::path(info.dli_fname).parent_path(), *modAssets, ec))
+			std::fprintf(stderr, "[oc4core] the game's own game core: the mod has none for this platform in its Assets\n");
 		return info.dli_fname;
 	}
 
