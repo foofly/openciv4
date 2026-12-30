@@ -8,6 +8,7 @@
 #include "Sounds.h"
 
 #include "core/FileUtil.h"
+#include "gfx/DdsImage.h"
 #include "media/Movie.h"
 #include "render/Input.h"
 #include "render/UiScale.h"
@@ -28,6 +29,7 @@
 #include "CvSelectionGroup.h"
 #include "CvTalkingHeadMessage.h"
 #include "CvUnit.h"
+#include "CyReplayInfo.h"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -657,6 +659,34 @@ namespace oc4::host
 		// The WorldBuilder: its mode, the mouse over the map (oc4wb, CyInterface)
 		host.def("ui_set_world_builder", [&ui](bool on) { ui.setWorldBuilder(on); });
 		host.def("ui_world_builder", [&ui] { return ui.worldBuilder(); });
+		// Advanced Start: whether its buying screen is up, and what can be bought: the game core's own lists for it
+		// (CvGameTextMgr's get...DataForAS), as [tab][list][(id, help, button)] with the numbers
+		// CvWorldBuilderScreen.refreshAdvancedStartTabCtrl gives the tabs and lists.
+		host.def("ui_in_advanced_start", [&ui] { return ui.isInAdvancedStart(); });
+		host.def("ui_advanced_start_lists", [] {
+			CvGameTextMgr& texts = CvGameTextMgr::GetInstance();
+			std::vector<CvWBData> cities, buildings, automate, units, improvements, routes, visibility, techs;
+			if (GC.getGame().getActivePlayer() != NO_PLAYER)
+			{
+				texts.getCityDataForAS(cities, buildings, automate);
+				texts.getUnitDataForAS(units);
+				texts.getImprovementDataForAS(improvements, routes);
+				texts.getVisibilityDataForAS(visibility);
+				texts.getTechDataForAS(techs);
+			}
+			const auto list = [](const std::vector<CvWBData>& items) {
+				py::list out;
+				for (const CvWBData& d : items)
+				{
+					const wchar_t* help = d.m_strHelp.GetCString();
+					out.append(py::make_tuple(d.m_iId, py::reinterpret_steal<py::object>(PyUnicode_FromWideChar(help, Py_ssize_t(std::wcslen(help)))),
+						std::string(d.m_strButton.GetCString())));
+				}
+				return out;
+			};
+			return py::make_tuple(py::make_tuple(list(cities), list(automate), list(buildings)), py::make_tuple(list(units)),
+				py::make_tuple(list(routes), list(improvements)), py::make_tuple(list(visibility)), py::make_tuple(list(techs)));
+		});
 		host.def("ui_mouse_plot", [&ui] {
 			if (ui.mouseX < 0)
 				return py::make_tuple(ui.mouseX, ui.mouseY);
@@ -684,6 +714,7 @@ namespace oc4::host
 			utility.engine().autoSave.set({ std::max(0, autoSaveInterval), std::max(1, autoSavesKept), openciv4AutoSaves });
 			utility.engine().maxFrameRate = std::max(0, maxFrameRate);
 		});
+		host.def("set_render_scale", [&utility](int percent) { utility.engine().renderScale = std::clamp(percent, 25, 100); });
 		// The option Cheat mode (the ini's CheatCode = chipotle): the cheat level, when it is switched
 		// (Game Details' own Allow Debug Tools may have set it otherwise since).
 		host.def("set_cheat_mode", [&utility](bool on) {
@@ -779,10 +810,33 @@ namespace oc4::host
 				if (what == name)
 					*hidden = on;
 		});
+		// The AI plays for the player, who watches (oc4watch; Utility's startWatching).
+		host.def("watch_state", [&utility] {
+			const Watch& w = utility.watch();
+			return py::make_tuple(w.on(), w.paused(), w.turnsLeft(), utility.wholeMap(), int(utility.seat()), int(GC.getGame().getActivePlayer()), w.fast());
+		});
+		host.def("watch_moving", [&utility] { return utility.GetAutorun(); }); // (the AI's moves run right now)
+		host.def("watch_problem", [&utility]() -> py::object {
+			const char* why = "";
+			return utility.canWatch(&why) ? py::object(py::none()) : py::object(py::str(why));
+		});
+		host.def("watch_start", [&utility](int turns) { return utility.startWatching(turns); });
+		host.def("watch_stop", [&utility] { utility.stopWatching(); });
+		host.def("watch_pause", [&utility](bool on) { utility.watch().pause(on); });
+		host.def("watch_fast", [&utility](bool on) { utility.watch().setFast(on); });
+		host.def("watch_whole_map", [&utility](bool on) { utility.setWholeMap(on); });
+		host.def("watch_as", [&utility, &ui](int player) {
+			if (!utility.viewAs(static_cast<PlayerTypes>(player)))
+				return false;
+			if (const CvCity* capital = CvPlayerAI::getPlayerNonInl(static_cast<PlayerTypes>(player)).getCapitalCity())
+				ui.lookAtX = capital->getX(), ui.lookAtY = capital->getY();
+			return true;
+		});
 		host.def("movie_playable", [&utility](const std::string& file) {
 			const auto at = utility.assets().locate(file);
 			return media::available() && at && !at->file.empty();
 		});
+		host.def("cheat_level", [&utility] { return utility.getChtLvl(); });
 		// the scripts' messages (CyInterface.addMessage; addImmediateMessage: the active player's,
 		// only shown)
 		host.def("ui_add_combat_message", [&ui](int player, py::object text) {
@@ -1131,6 +1185,7 @@ if _walls:
 			// (the profile's field of view, CivilizationIV.ini's FIELD_OF_VIEW, over GlobalDefines.xml's)
 			py::module_::import("oc4options").attr("gameStarted")(); // (its own errors its own)
 			py::module_::import("oc4debug").attr("newGame")();
+			py::module_::import("oc4watch").attr("newGame")();
 			if (g_mapView)
 				g_mapView->debug = {}, g_mapView->debugStop();
 			m_active = true;
@@ -1381,6 +1436,7 @@ if _walls:
 			}
 		}
 		window.setMaxFrameRate(m_utility.engine().maxFrameRate);
+		window.setRenderScale(m_utility.engine().renderScale);
 		g_mapView = m_menu ? nullptr : &window.mapView();
 		if (!m_menu) // (the main menu has no map to scroll)
 			window.setEdgeScroll(m_utility.edgeScroll());
@@ -1422,11 +1478,24 @@ if _walls:
 				}
 				const auto [mouseX, mouseY] = window.mousePosition();
 				screens.attr("setMouse")(std::max(mouseX, 0), std::max(mouseY, 0));
+				// (the game's screens the menu opens, the Hall of Fame and the Civilopedia: updated as in a game;
+				// the menu is there again when none is up)
+				m_menuCovered = false;
+				const float dt = m_lastUpdate.time_since_epoch().count() ? std::min(std::chrono::duration<float>(now - m_lastUpdate).count(), 0.25f) : 0.0f;
+				m_lastUpdate = now;
+				for (py::handle id : screens.attr("shownScreens")().cast<py::list>())
+					if (const int screen = id.cast<int>(); screen != m_mainId && screen != kOptionsScreen)
+					{
+						m_menuCovered = true;
+						py::module_::import("CvScreensInterface").attr("update")(py::make_tuple(screen, dt));
+					}
+				py::module_::import("oc4menu").attr("covered")(m_menuCovered);
 				if (const long long version = screens.attr("version")().cast<long long>(); version != m_version)
 				{
 					m_version = version;
 					rebuild(window);
 				}
+				screenMinimap(window);
 			}
 			catch (py::error_already_set& e)
 			{
@@ -1469,6 +1538,10 @@ if _walls:
 				// (a frame late now and then keeps the beat; a long stall starts it again)
 				m_nextMainUpdate = now - m_nextMainUpdate < kMainUpdate ? m_nextMainUpdate + kMainUpdate : now + kMainUpdate;
 				entry.attr("forceScreenUpdate")(py::make_tuple(m_mainId));
+				// (Advanced Start's screen as often, "every 250 MS" says CvWorldBuilderScreen.updateScreen: it shows
+				// the points left and makes its lists again after a purchase, Advanced_Start_DIRTY_BIT)
+				if (ui.isInAdvancedStart() && ui.worldBuilder())
+					entry.attr("forceScreenUpdate")(py::make_tuple(py::module_::import("CvScreenEnums").attr("WORLDBUILDER_SCREEN")));
 			}
 			// The turn log, as the game core asks for it.
 			switch (ui.turnLogRequest.exchange(Interface::TurnLog::None))
@@ -1479,6 +1552,7 @@ if _walls:
 			default: break;
 			}
 			py::module_::import("oc4debug").attr("tick")(); // (the Unit Debug Menu: the unit selected now)
+			py::module_::import("oc4watch").attr("tick")(); // (the AI plays for the player: its window)
 			// The screens over it, as the original engine updates them every frame (the replay
 			// plays its turns so, the military advisor's flashing plots end so).
 			const float dt = m_lastUpdate.time_since_epoch().count() ? std::min(std::chrono::duration<float>(now - m_lastUpdate).count(), 0.25f) : 0.0f;
@@ -1545,45 +1619,7 @@ if _walls:
 				m_version = version;
 				rebuild(window);
 			}
-			// A screen's own minimap, when it changed (its plots where the window shows them, or as
-			// they are on another map).
-			if (const py::object mm = screens.attr("minimapOverlay")(m_minimapVersion); !mm.is_none())
-			{
-				render::MapWindow::ScreenMinimap s;
-				const py::tuple t = mm.cast<py::tuple>();
-				if (t.size() >= 7)
-				{
-					s.version = m_minimapVersion = t[0].cast<long long>();
-					s.width = t[1].cast<int>(), s.height = t[2].cast<int>();
-					const bool sameMap = t[3].cast<bool>();
-					s.territory = t[4].cast<float>();
-					s.terrain = sameMap;
-					s.wholeMap = t.size() >= 8 && t[7].cast<bool>();
-					CvMap& map = GC.getMap();
-					const int W = sameMap ? map.getGridWidth() : s.width, H = sameMap ? map.getGridHeight() : s.height;
-					const auto place = [&](int x, int y) -> std::optional<std::pair<int, int>> {
-						return x >= 0 && y >= 0 && x < W && y < H ? std::optional(std::pair{ x, y }) : std::nullopt;
-					};
-					if (sameMap)
-						s.width = W, s.height = H;
-					s.colors.assign(size_t(std::max(W, 0)) * size_t(std::max(H, 0)), 0);
-					for (py::handle h : t[5].cast<py::list>())
-					{
-						const py::tuple c = py::reinterpret_borrow<py::tuple>(h);
-						if (const auto at = place(c[0].cast<int>(), c[1].cast<int>()); at && at->first >= 0 && at->first < W && at->second >= 0 && at->second < H)
-							s.colors[size_t(at->first) + size_t(at->second) * size_t(W)] = c[2].cast<uint32_t>();
-					}
-					for (py::handle h : t[6].cast<py::list>())
-					{
-						const py::tuple c = py::reinterpret_borrow<py::tuple>(h);
-						if (const auto at = place(c[0].cast<int>(), c[1].cast<int>()))
-							s.flashes.push_back({ at->first, at->second, c[2].cast<uint32_t>() });
-					}
-				}
-				else
-					m_minimapVersion = 0;
-				window.setScreenMinimap(std::move(s));
-			}
+			screenMinimap(window);
 		}
 		catch (py::error_already_set& e)
 		{
@@ -1657,6 +1693,79 @@ if _walls:
 		}
 	}
 
+	// The picture of its land a replay keeps (CvReplayInfo::getMinimapPixels: MINIMAP_RENDER_SIZE square, half a byte a
+	// pixel, DXT1's), for a replay from the Hall of Fame. This game's own is drawn from its map.
+	void Screens::replayPicture(CyReplayInfo& cy, render::MapWindow::ScreenMinimap& s)
+	{
+		const CvReplayInfo* info = cy.getReplayInfo();
+		const auto* inside = reinterpret_cast<const char*>(info);
+		const py::object own = py::module_::import("CvPythonExtensions").attr("CyGame")().attr("getReplayInfo")();
+		if (!info || (!own.is_none() && info == own.cast<CyReplayInfo&>().getReplayInfo()) || (inside >= reinterpret_cast<const char*>(&cy) && inside < reinterpret_cast<const char*>(&cy + 1)))
+			return;
+		const unsigned char* pixels = info->getMinimapPixels();
+		const int size = GC.getDefineINT("MINIMAP_RENDER_SIZE");
+		if (!pixels || size < 4 || size % 4)
+			return;
+		if (m_replayShown != info || !m_replayPicture)
+		{
+			gfx::Image dxt{ .format = gfx::PixelFormat::BC1, .width = uint32_t(size), .height = uint32_t(size) };
+			const size_t bytes = size_t(size) * size_t(size) / 2;
+			dxt.mips.push_back({ uint32_t(size), uint32_t(size), uint32_t(size) * 2, 0, bytes });
+			const auto* from = reinterpret_cast<const std::byte*>(pixels);
+			dxt.data.assign(from, from + bytes);
+			m_replayPicture = std::make_shared<const std::vector<uint8_t>>(gfx::decodeBgra(dxt));
+			m_replayShown = info;
+			++m_replayPictures;
+		}
+		s.picture = m_replayPicture, s.pictureSize = uint32_t(size), s.pictureVersion = m_replayPictures;
+	}
+
+	// A screen's own minimap, when it changed (its plots where the window shows them, or as
+	// they are on another map).
+	void Screens::screenMinimap(render::MapWindow& window)
+	{
+		py::module_ screens = py::module_::import("oc4screens");
+		if (const py::object mm = screens.attr("minimapOverlay")(m_minimapVersion); !mm.is_none())
+		{
+			render::MapWindow::ScreenMinimap s;
+			const py::tuple t = mm.cast<py::tuple>();
+			if (t.size() >= 7)
+			{
+				s.version = m_minimapVersion = t[0].cast<long long>();
+				s.width = t[1].cast<int>(), s.height = t[2].cast<int>();
+				const bool sameMap = t[3].cast<bool>();
+				s.territory = t[4].cast<float>();
+				s.terrain = sameMap;
+				s.wholeMap = t.size() >= 8 && t[7].cast<bool>();
+				if (t.size() >= 9 && !t[8].is_none())
+					replayPicture(t[8].cast<CyReplayInfo&>(), s);
+				CvMap& map = GC.getMap();
+				const int W = sameMap ? map.getGridWidth() : s.width, H = sameMap ? map.getGridHeight() : s.height;
+				const auto place = [&](int x, int y) -> std::optional<std::pair<int, int>> {
+					return x >= 0 && y >= 0 && x < W && y < H ? std::optional(std::pair{ x, y }) : std::nullopt;
+				};
+				if (sameMap)
+					s.width = W, s.height = H;
+				s.colors.assign(size_t(std::max(W, 0)) * size_t(std::max(H, 0)), 0);
+				for (py::handle h : t[5].cast<py::list>())
+				{
+					const py::tuple c = py::reinterpret_borrow<py::tuple>(h);
+					if (const auto at = place(c[0].cast<int>(), c[1].cast<int>()); at && at->first >= 0 && at->first < W && at->second >= 0 && at->second < H)
+						s.colors[size_t(at->first) + size_t(at->second) * size_t(W)] = c[2].cast<uint32_t>();
+				}
+				for (py::handle h : t[6].cast<py::list>())
+				{
+					const py::tuple c = py::reinterpret_borrow<py::tuple>(h);
+					if (const auto at = place(c[0].cast<int>(), c[1].cast<int>()))
+						s.flashes.push_back({ at->first, at->second, c[2].cast<uint32_t>() });
+				}
+			}
+			else
+				m_minimapVersion = 0;
+			window.setScreenMinimap(std::move(s));
+		}
+	}
+
 	std::string Screens::help(const Item& item) const
 	{
 		if (item.widget >= 0 && item.widget != WIDGET_GENERAL)
@@ -1685,6 +1794,56 @@ if _walls:
 		return {};
 	}
 
+	namespace
+	{
+		// A graph's layers as a picture, W by H: each fills all under its line, a later one over the ones before.
+		std::vector<uint8_t> graphPicture(const py::list& layers, int W, int H)
+		{
+			std::vector<uint8_t> px(size_t(W) * size_t(H) * 4, 0);
+			for (py::handle h : layers)
+			{
+				const py::tuple layer = py::reinterpret_borrow<py::tuple>(h);
+				const uint32_t c = layer[0].cast<uint32_t>();
+				std::vector<std::pair<float, float>> line;
+				for (py::handle p : layer[1].cast<py::list>())
+				{
+					const py::tuple at = py::reinterpret_borrow<py::tuple>(p);
+					line.emplace_back(at[0].cast<float>(), at[1].cast<float>());
+				}
+				size_t k = 1;
+				for (int x = 0; x < W && line.size() >= 2; ++x)
+				{
+					const float u = (float(x) + 0.5f) / float(W);
+					while (k + 1 < line.size() && line[k].first < u)
+						++k;
+					const auto &a = line[k - 1], &b = line[k];
+					if (u < a.first || u > b.first)
+						continue;
+					const float value = a.second + (b.second - a.second) * (u - a.first) / std::max(b.first - a.first, 1e-6f);
+					for (int y = std::clamp(int(std::lround((1 - value) * float(H))), 0, H); y < H; ++y)
+					{
+						uint8_t* to = &px[(size_t(y) * size_t(W) + size_t(x)) * 4];
+						to[0] = uint8_t(c >> 16), to[1] = uint8_t(c >> 8), to[2] = uint8_t(c), to[3] = 255;
+					}
+				}
+			}
+			return px;
+		}
+
+		void graphItem(GraphPicture& g, render::MapWindow::UiItem& item, int version, const py::handle& layers, std::wstring labelX, std::wstring labelY)
+		{
+			// (the room round the filled part, for the labels: 20 and 17 pixels in the replay's, 550 by 264, on Windows)
+			const int W = int(item.x1 - item.x0) - 40, H = int(item.y1 - item.y0) - 34;
+			if (W > 0 && H > 0 && version > 0)
+			{
+				if (g.version != version || !g.pixels || g.width != W || g.height != H)
+					g = { version, W, H, std::make_shared<const std::vector<uint8_t>>(graphPicture(layers.cast<py::list>(), W, H)) };
+				item.picture = g.pixels, item.pictureWidth = W, item.pictureHeight = H, item.pictureVersion = uint64_t(version);
+			}
+			item.labelX = std::move(labelX), item.labelY = std::move(labelY);
+		}
+	}
+
 	void Screens::rebuild(render::MapWindow& window)
 	{
 		using Kind = render::MapWindow::UiItem::Kind;
@@ -1692,7 +1851,7 @@ if _walls:
 			{ "button", Kind::Button }, { "checkbox", Kind::CheckBox }, { "label", Kind::Label }, { "text", Kind::Text }, { "multiline", Kind::Multiline },
 			{ "bar", Kind::Bar }, { "line", Kind::Line }, { "header", Kind::Header }, { "cell", Kind::Cell }, { "dropdown", Kind::Dropdown },
 			{ "endturn", Kind::EndTurnText }, { "endbutton", Kind::EndTurnButton }, { "minimap", Kind::Minimap }, { "graphic", Kind::Graphic },
-			{ "separator", Kind::Separator }, { "edit", Kind::Edit }, { "slider", Kind::Slider }, { "option", Kind::Cell }, { "flag", Kind::Flag }, { "scrollbar", Kind::Scrollbar },
+			{ "separator", Kind::Separator }, { "edit", Kind::Edit }, { "slider", Kind::Slider }, { "graph", Kind::Graph }, { "option", Kind::Cell }, { "flag", Kind::Flag }, { "scrollbar", Kind::Scrollbar },
 			{ "leaderhead", Kind::Leaderhead }, { "model", Kind::Model }, { "movie", Kind::Movie }, { "row", Kind::Row }, { "plot", Kind::Plot } };
 		std::vector<render::MapWindow::UiItem> items;
 		m_items.clear();
@@ -1761,6 +1920,8 @@ if _walls:
 				item.barPercent = t[24].cast<float>();
 				item.barLast = t.size() >= 26 && t[25].cast<bool>();
 			}
+			if (item.kind == Kind::Graph)
+				graphItem(m_graphs[info.name], item, t[23].cast<int>(), t[24], toWide(t[8]), toWide(t[25]));
 			if (item.kind == Kind::Leaderhead)
 			{
 				// (the leader's art: its model, its animations, its scene; "attitude action count")
@@ -1828,6 +1989,8 @@ if _walls:
 					{
 						item.modelLayers = item.leaderButton.substr(second + 1);
 						item.leaderButton.resize(second);
+						if (item.modelLayers == "menu")
+							item.modelMenu = true, item.modelLayers.clear();
 					}
 				}
 				item.text.clear();
@@ -1961,7 +2124,7 @@ if _walls:
 		// its screen, name and part: a script that redraws on it (new widgets, the same name) hears
 		// it once. Only the game's screens (not the host's menu, options, turn log or talks).
 		constexpr int kMoveOn = 4, kMoveOff = 5; // NotifyCode in oc4engine.py
-		const int hovered = m_menu ? -1 : window.uiHovered();
+		const int hovered = m_menu && !m_menuCovered ? -1 : window.uiHovered();
 		std::optional<Item> now;
 		if (hovered >= 0 && size_t(hovered) < m_items.size())
 		{
@@ -2155,6 +2318,13 @@ if _walls:
 			// advisor's leaders)
 			if (it.checkbox && !right)
 				screens.attr("toggle")(it.screen, it.name);
+			// (the end turn button while the AI plays for who watches: one turn, then paused)
+			if (it.widget == WIDGET_END_TURN && m_utility.watch().on())
+			{
+				if (!right)
+					m_utility.watch().step();
+				return;
+			}
 			// The widget's own action in the DLL, as the original's widgets have it.
 			if (it.widget >= 0 && it.widget != WIDGET_GENERAL)
 			{
@@ -2196,7 +2366,7 @@ if _walls:
 					 py::cast(it.widget), py::cast(it.data1), py::cast(it.data2), py::cast(it.option) })
 				args.append(o);
 			// (the host's own screens: the menu's, the turn log's)
-			const char* handler = it.name.starts_with("OC4WB") ? "oc4wb" : it.name.starts_with("OC4Flyout") ? "oc4flyout" : it.screen == kOptionsScreen ? "oc4options" : m_menu ? "oc4menu" :
+			const char* handler = it.name.starts_with("OC4WB") ? "oc4wb" : it.name.starts_with("OC4Flyout") ? "oc4flyout" : it.name.starts_with("OC4Watch") ? "oc4watch" : it.screen == kOptionsScreen ? "oc4options" : m_menu && it.screen == m_mainId ? "oc4menu" :
 				it.screen == kTurnLogScreen ? "oc4turnlog" : "CvScreensInterface";
 			py::module_::import(handler).attr("handleInput")(py::tuple(args));
 		}
@@ -2223,7 +2393,7 @@ if _walls:
 
 	void Screens::character(int key, bool down, bool shift, bool ctrl, bool alt)
 	{
-		if (!m_active || m_menu || key < 0)
+		if (!m_active || (m_menu && !m_menuCovered) || key < 0)
 			return;
 		int top = -1;
 		try
@@ -2389,6 +2559,20 @@ if _walls:
 		}
 	}
 
+	void Screens::watchKey()
+	{
+		if (!m_active || m_menu)
+			return;
+		try
+		{
+			py::module_::import("oc4watch").attr("key")();
+		}
+		catch (py::error_already_set& e)
+		{
+			printPythonError(e);
+		}
+	}
+
 	bool Screens::holdsInput()
 	{
 		if (!m_active || m_menu)
@@ -2461,7 +2645,7 @@ if _walls:
 			if (hideFlyout())
 				return true;
 			if (m_menu)
-				return py::module_::import("oc4menu").attr("escape")().cast<bool>();
+				return (m_menuCovered && screens.attr("escapeTop")().cast<bool>()) || py::module_::import("oc4menu").attr("escape")().cast<bool>();
 			// (a talk: its way out, when it has one, even with an advisor opened over it: the
 			// original's Esc answers the talk under it, seen in Wine)
 			if (m_utility.diplomacy().active())

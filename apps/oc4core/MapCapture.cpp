@@ -1,5 +1,6 @@
 #include "MapCapture.h"
 
+#include "GameCoreImports.h"
 #include "GameFont.h"
 #include "Interface.h"
 #include "Xml.h"
@@ -1567,12 +1568,18 @@ namespace oc4::host
 				s.cloudTexture = image->key;
 		if (const CvArtInfoInterface* art = ARTFILEMGR.getInterfaceArtInfo("LIGHTING_SUNLIGHT"); art && art->getPath())
 			s.sunLight = art->getPath();
+		// (the models are these entries' paths: their NIF is "None")
+		for (const auto& [tag, to] : { std::pair{ "ART_GLOBEVIEW_WORLD_CAP", &s.capModel }, { "ART_GLOBEVIEW_NIGHTSKY", &s.nightSkyModel } })
+			if (const CvArtInfoMisc* art = ARTFILEMGR.getMiscArtInfo(tag))
+				*to = art->getPath() ? art->getPath() : "";
 		// (no art define names the flag's medallions: the engine's own files, as the original's)
 		static const char medallionsArt = 0;
 		s.flagMedallions = modelIndex(&medallionsArt, "Art/Units/Flag/Medallions.nif", "Art/Units/Flag/Medallions.kfm", 1);
 		s.cameraTravelDistance = defineOr("CAMERA_MAX_TRAVEL_DISTANCE", 3000);
 		// (the pitches are negative there: below the horizon)
 		s.cameraLowerPitch = std::abs(GC.getDefineFLOAT("CAMERA_LOWER_PITCH")) > 0 ? std::abs(GC.getDefineFLOAT("CAMERA_LOWER_PITCH")) : 28;
+		s.wasVisible = defineOr("FOW_WAS_VISIBLE_COLOR", 0.43f);
+		s.minimapWasVisible = defineOr("FOW_MINIMAP_WAS_VISIBLE_COLOR", 0.43f);
 		s.cameraUpperPitch = std::abs(GC.getDefineFLOAT("CAMERA_UPPER_PITCH")) > 0 ? std::abs(GC.getDefineFLOAT("CAMERA_UPPER_PITCH")) : 90;
 		const int landscape = GC.getActiveLandscapeID();
 		if (landscape >= 0 && landscape < GC.getNumLandscapeInfos())
@@ -1609,9 +1616,15 @@ namespace oc4::host
 
 		const TeamTypes active = game.getActiveTeam();
 		// (the WorldBuilder shows the map as it is, not as the active team knows it)
-		const bool everything = gDLL->GetWorldBuilderMode() || game.isDebugMode();
+		// (but Advanced Start's buying screen only what the player knows, seen in the original on Windows)
+		const bool everything = (gDLL->GetWorldBuilderMode() && !gDLL->getInterfaceIFace()->isInAdvancedStart()) || game.isDebugMode();
 		const CvCity* selectedCity = selection && gDLL->getInterfaceIFace()->isCityScreenUp() ? gDLL->getInterfaceIFace()->getHeadSelectedCity() : nullptr;
 		std::vector<bool> cityWorkable(size_t(s.width) * size_t(s.height), false);
+		// Under a city's screen the land that is not its own is darkened as land out of sight is
+		// (CvPlot::updateFog: every plot whose working city is not the selected one, with
+		// CITY_SCREEN_FOG_ENABLED). Only the plots round a city can have it as their working city.
+		bool cityFog = selectedCity && GC.getDefineINT("CITY_SCREEN_FOG_ENABLED") != 0 && !gDLL->getInterfaceIFace()->isBareMapMode();
+		std::vector<bool> cityLand(cityWorkable.size(), false);
 		if (selectedCity)
 		{
 			// canWork is part of the DLL's Python API, but not its exported C++ interface.
@@ -1622,14 +1635,24 @@ namespace oc4::host
 				for (int i = 0; i < NUM_CITY_PLOTS; ++i)
 				{
 					const auto p = city.attr("getCityIndexPlot")(i);
-					if (p.attr("isNone")().cast<bool>() || !city.attr("canWork")(p).cast<bool>())
+					if (p.attr("isNone")().cast<bool>())
 						continue;
 					const int x = p.attr("getX")().cast<int>(), y = p.attr("getY")().cast<int>();
-					if (x >= 0 && x < s.width && y >= 0 && y < s.height)
-						cityWorkable[size_t(x) + size_t(y) * size_t(s.width)] = true;
+					if (x < 0 || x >= s.width || y < 0 || y >= s.height)
+						continue;
+					const size_t at = size_t(x) + size_t(y) * size_t(s.width);
+					if (cityFog)
+						// (getWorkingCity is not in the exported C++ interface either)
+						if (const auto works = p.attr("getWorkingCity")(); !works.is_none() && !works.attr("isNone")().cast<bool>())
+							cityLand[at] = works.attr("getID")().cast<int>() == selectedCity->getID() && works.attr("getOwner")().cast<int>() == int(selectedCity->getOwner());
+					cityWorkable[at] = city.attr("canWork")(p).cast<bool>();
 				}
 			}
-			catch (const py::error_already_set& e) { std::fprintf(stderr, "[oc4core] city yields: %s\n", e.what()); }
+			catch (const py::error_already_set& e)
+			{
+				std::fprintf(stderr, "[oc4core] city yields: %s\n", e.what());
+				cityFog = false; // (its land not known: nothing darkened)
+			}
 		}
 		const auto actions = Entities::actions();
 		s.plots.assign(size_t(s.width) * size_t(s.height), {});
@@ -1718,6 +1741,7 @@ namespace oc4::host
 			v.revealed = active == NO_TEAM || plot->isRevealed(active, false);
 			v.visible = active == NO_TEAM || plot->isVisible(active, false);
 			v.cityWorkable = cityWorkable[size_t(plot->getX()) + size_t(plot->getY()) * size_t(s.width)];
+			v.cityDark = cityFog && !cityLand[size_t(plot->getX()) + size_t(plot->getY()) * size_t(s.width)];
 			v.worked = workedByActive;
 			if (v.revealed)
 				shownYields(*plot, i, everything, active, v.yields);
@@ -2091,7 +2115,7 @@ namespace oc4::host
 		// (the mouse on the city's bar: its growth, production and buildings, and how to select it, as
 		// the original's, seen on Windows; only for a city one may look into, one's own or one the spies
 		// see, CvCity::canBeSelected. Another's bar gives its plot's help: testgames/shots/pn50-feedback2/h1, h3)
-		if (CvCity* city = cityBar ? plot->getPlotCity() : nullptr; city && city->canBeSelected())
+		if (CvCity* city = cityBar ? plot->getPlotCity() : nullptr; city && city->canBeSelected() && hasCityBarHelp())
 		{
 			GAMETEXT.setCityBarHelp(help, city);
 			return gameMarkup(help.getCString());
@@ -2141,6 +2165,8 @@ namespace oc4::host
 			out.checked = it.checked;
 			out.width = float(it.width), out.height = float(it.height);
 			out.centred = (it.flags & DLL_FONT_CENTER_JUSTIFY) != 0;
+			// (the SDK's launchEventPopup adds what canDoEvent refuses with bOption false and no id: shown, not a choice)
+			out.enabled = it.widget.m_eWidgetType != WIDGET_CHOOSE_EVENT || it.widget.m_bOption;
 			out.spinStep = it.spinStep;
 			out.spinMin = it.spinMin;
 			out.spinMax = it.spinMax;
@@ -2177,6 +2203,10 @@ namespace oc4::host
 			int iter = 0;
 			if (const CvUnit* first = player(active).firstUnit(&iter)) // no city yet: the settlers
 				return { first->getX(), first->getY() };
+			// (Advanced Start: neither yet; its screen looks at the starting plot, CvWorldBuilderScreen.interfaceScreen)
+			// (the option, not the player's points: getAdvancedStartPoints is not in every mod's game core, AdvCiv's for one)
+			if (const CvPlot* start = player(active).getStartingPlot(); start && player(active).isAlive() && GC.getGame().isOption(GAMEOPTION_ADVANCED_START))
+				return { start->getX(), start->getY() };
 		}
 		if (!m_snapshot.cities.empty()) // the active player has none: someone's
 			return { m_snapshot.cities.front().x, m_snapshot.cities.front().y };

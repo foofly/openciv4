@@ -149,7 +149,8 @@ cbuffer Frame : register(b0, UNIFORMS)
 	float4 globe;        // the globe view: the point it is centred on (xy), its radius (z, 0: flat), the map's wrap width (w)
 	float4 globeMap;     // ... the map's middle row (x), the radius of its curve from south to north (y), how far the
 	                     // flat map has bent into it (z: 0 flat, 1 the globe), a world unit of the map eastwards (w: units of arc)
-	float3 unitLightDir;     float pad4; // the units' own light (flags bit 14): Art/Terrain/Lights/UnitLight.nif
+	float3 unitLightDir;     float wasVisible; // (the fog of war: how bright what was seen but is not now is)
+	                         // the units' own light (flags bit 14): Art/Terrain/Lights/UnitLight.nif
 	float3 unitLightColor;   float pad5;
 	float3 unitAmbientLight; float pad6;
 	float3 mechLightDir;     float pad7; // the mech units' light (flags bit 19): Art/Terrain/Lights/mechlight.nif, the unit light's colours
@@ -338,8 +339,10 @@ float distanceFog(float3 p)
 
 		// The terrain's heights (R32Float, sample (i, j) at (i, j) * cellSize) for models drawn on the ground.
 		void setGround(const GpuImage* heights, float cellSize, uint32_t columns, uint32_t rows, float wrapWidth);
-		// The fog of war over the models, as the terrain shows it: the plots (RGBA16, bit 2 of
-		// alpha revealed, bit 3 visible) of plotSize; nullptr for none.
+		// How bright what lies in the fog of war, seen before but not now, is (setFog).
+		void setWasVisible(float brightness) { m_wasVisible = brightness; }
+		// The fog of war over the models, as the terrain shows it: the plots (RGBA16, their
+		// brightness in blue: 0 never seen, wasVisible seen before, 1 seen now) of plotSize; nullptr for none.
 		void setFog(const GpuImage* plots, float plotSize, uint32_t columns, uint32_t rows, bool wrapX, bool wrapY);
 
 		// Textures: subresources layer by layer, each layer's mips from the largest, rows tightly packed.
@@ -401,7 +404,15 @@ float distanceFog(float3 p)
 		void setSamples(uint32_t samples) { m_samplesWanted = std::max(1u, samples); }
 		uint32_t samples() const { return m_samples; }
 		// The samples of the pass drawn now (a pipeline for it must have as many).
-		uint32_t passSamples() const { return (!m_target.color || m_target.color == m_color->texture) ? m_samples : 1; }
+		uint32_t passSamples() const { return (!m_target.color || m_target.color == sceneColor()) ? m_samples : 1; }
+		// Render scale (the option Map resolution): the map drawn into a target this part of the window's
+		// size (1, 0.5, 0.25), stretched over the window before the interface, which keeps the window's
+		// own pixels. From the next beginFrame. 1: drawn straight into the window's target, as before.
+		void setSceneScale(float scale) { m_sceneScaleWanted = scale >= 0.99f ? 1.0f : std::max(0.125f, scale); }
+		float sceneScale() const { return m_sceneScale; }
+		// The map's picture is done: stretched over the window's target (beginFrame's scale), and what is
+		// drawn next goes there. Called by itself before the interface, readback and present.
+		void endScene();
 		static SDL_GPUSampleCount sampleCount(uint32_t samples);
 		// Row-major view-projection of the current frame (p_clip = M * p).
 		const float* viewProjection() const { return m_viewProj; }
@@ -441,9 +452,11 @@ float distanceFog(float3 p)
 			SDL_GPUTextureFormat format, const void* data);
 		void upload(SDL_GPUBuffer* buffer, uint32_t offset, const void* data, uint32_t bytes);
 		SDL_GPUTransferBufferLocation stage(uint32_t bytes, const std::function<void(uint8_t*)>& write);
+		void submit(SDL_GPUCommandBuffer* cmd);
+		void refused();
 		struct Rows
 		{
-			uint32_t count, bytes, pitch, pixels; // how many, a row's own bytes, the bytes to the next, those as pixels
+			uint32_t count, bytes, pitch, pixels, side; // how many, a row's own bytes, the bytes to the next, those as pixels, a block's side
 		};
 		Rows rowsOf(SDL_GPUTextureFormat format, uint32_t width, uint32_t height) const;
 		using Share = BufferShare;
@@ -455,14 +468,24 @@ float distanceFog(float3 p)
 		SDL_Window* m_window = nullptr;
 		SDL_GPUDevice* m_device = nullptr;
 		uint32_t m_width = 0, m_height = 0;
+		bool m_wideRgba16 = false; // TextureFormat::RGBA16 kept as 32-bit floats: the device has no 16-bit unorm
 		SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
 		std::shared_ptr<GpuImage> m_color, m_depth;
 		std::shared_ptr<GpuImage> m_msColor, m_msDepth; // (anti-aliasing: the main target's samples, resolved into m_color)
 		uint32_t m_samples = 1, m_samplesWanted = 1, m_samplesAsked = 1;
+		// (render scale: the map's own smaller target, none at 1; m_inScene between beginFrame and endScene)
+		std::shared_ptr<GpuImage> m_sceneColor, m_sceneDepth;
+		uint32_t m_sceneWidth = 0, m_sceneHeight = 0;
+		float m_sceneScale = 1, m_sceneScaleWanted = 1;
+		bool m_inScene = false;
+		void createSceneTargets();
+		SDL_GPUTexture* sceneColor() const { return m_sceneColor ? m_sceneColor->texture : m_color->texture; }
+		Target mainTarget() const;
 
 		SDL_GPUCommandBuffer* m_cmd = nullptr;
 		std::deque<SDL_GPUFence*> m_unshown; // pictures sent to the graphics card for no window to show (present)
 		uint32_t m_samplersUsed = 0; // (in m_cmd)
+		bool m_samplerHeap = false; // (the driver has a sampler heap that fills: D3D12; see reserveSamplers)
 		SDL_GPURenderPass* m_pass = nullptr;
 		Target m_target;
 		bool m_clearColor = false, m_clearDepth = false;
@@ -487,13 +510,14 @@ float distanceFog(float3 p)
 		SDL_GPUSampler* m_linearClamp = nullptr;
 		std::shared_ptr<GpuImage> m_white, m_noHeights, m_noPlots;
 		SDL_GPUTransferBuffer* m_stage = nullptr; // (stage()'s area, and how much of it is used)
-		uint32_t m_stageUsed = 0, m_rowAlign = 1;
+		uint32_t m_stageUsed = 0, m_rowAlign = 1, m_refused = 0;
 		Share m_meshVertices, m_meshIndices; // (share()'s buffers with room left)
 		const GpuImage* m_ground = nullptr;
 		float m_groundCell = 1, m_groundWrap = 0;
 		uint32_t m_groundColumns = 0, m_groundRows = 0;
 		const GpuImage* m_fog = nullptr;
 		float m_fogPlot = 0;
+		float m_wasVisible = 0.43f;
 		uint32_t m_fogColumns = 0, m_fogRows = 0, m_fogWrap = 0;
 		std::map<std::string, std::shared_ptr<GpuImage>> m_textures; // by asset key
 

@@ -15,6 +15,11 @@ namespace oc4::host
 {
 	std::filesystem::path loadGameCore(const std::optional<std::filesystem::path>& modAssets)
 	{
+#ifdef __EMSCRIPTEN__
+		if (modAssets)
+			std::fprintf(stderr, "[oc4core] a mod's own game core is not loaded on this platform yet: running the vanilla one\n");
+		return "CvGameCoreDLL (linked in)";
+#else
 		if (modAssets)
 			for (const auto& file : std::filesystem::directory_iterator(*modAssets))
 				if (file.is_regular_file() && toLowerAscii(utf8Path(file.path().filename())).starts_with("cvgamecoredll"))
@@ -27,7 +32,10 @@ namespace oc4::host
 		if (modAssets && !std::filesystem::equivalent(std::filesystem::path(info.dli_fname).parent_path(), *modAssets, ec))
 			std::fprintf(stderr, "[oc4core] the game's own game core: the mod has none for this platform in its Assets\n");
 		return info.dli_fname;
+#endif
 	}
+
+	bool hasCityBarHelp() { return true; }
 
 	void setGameCoreModulePaths(const std::filesystem::path&, const std::filesystem::path&) {}
 }
@@ -174,6 +182,8 @@ namespace oc4::host
 	{
 		UINT WINAPI getACP() { return 1252; }
 
+		constexpr char kCityBarHelp[] = "?setCityBarHelp@CvGameTextMgr@@QEAAXAEAVCvWStringBuffer@@PEAVCvCity@@@Z";
+
 		// What the executable imports from the game core that it does not export (a delay-loaded name would fail at its first call).
 		std::string missingExports(HMODULE core)
 		{
@@ -188,7 +198,7 @@ namespace oc4::host
 				for (auto* name = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + dll->ImportNameTableRVA); name->u1.AddressOfData; ++name)
 				{
 					const char* fn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + name->u1.AddressOfData)->Name;
-					if (!IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal) && !GetProcAddress(core, fn))
+					if (!IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal) && !GetProcAddress(core, fn) && std::strcmp(fn, kCityBarHelp) != 0)
 						missing += std::string("\n  ") + fn;
 				}
 			}
@@ -216,6 +226,12 @@ namespace oc4::host
 			reinterpret_cast<const void*>(&setUnhandledExceptionFilter), reinterpret_cast<const void*>(&getACP) };
 		patchImports(g_gameCore, names, replacements);
 		return file;
+	}
+
+	bool hasCityBarHelp()
+	{
+		static const bool has = GetProcAddress(gameCore(), kCityBarHelp) != nullptr;
+		return has;
 	}
 
 	void setGameCoreModulePaths(const std::filesystem::path& exe, const std::filesystem::path& gameCoreDll)

@@ -268,8 +268,8 @@ namespace oc4::host
 		// player's Chat Log as "Julius Caesar> hi" and on the screen as "[Julius Caesar to all]:  hi",
 		// both in the sender's colour; the recipients by the target: all humans, the sender's team's,
 		// or that player, the sender too, as ChatTargetTypes has them)
-		if (from < 0 || from >= GC.getMAX_PLAYERS() || text.empty())
-			return;
+		if (from < 0 || from >= GC.getMAX_PLAYERS() || text.empty() || target >= GC.getMAX_PLAYERS() || target < CHATTARGET_TEAM)
+			return; // (the target is another game's word: a player, all or the team)
 		const CvPlayerAI& sender = CvPlayerAI::getPlayerNonInl(from);
 		for (int p = 0; p < GC.getMAX_PLAYERS(); ++p)
 		{
@@ -591,7 +591,12 @@ namespace oc4::host
 			return head ? head->getGroup() : nullptr;
 		if (!m_selectionGroup)
 		{
-			m_selectionGroup = std::make_shared<CvSelectionGroupAI>();
+			// (room to spare: the constructor is the mod's, and its class can be larger than the one here, as Chronicles of Mankind's is)
+			constexpr size_t kRoom = sizeof(CvSelectionGroupAI) + 4096;
+			m_selectionGroup = std::shared_ptr<CvSelectionGroupAI>(new (::operator new(kRoom)) CvSelectionGroupAI, [](CvSelectionGroupAI* group) {
+				group->~CvSelectionGroupAI();
+				::operator delete(group);
+			});
 			m_selectionGroup->init(FFreeList::INVALID_INDEX, NO_PLAYER);
 		}
 		CvSelectionGroup& list = *m_selectionGroup;
@@ -755,11 +760,24 @@ namespace oc4::host
 	{
 		if (bTurnOn == m_worldBuilder)
 			return;
+		// Advanced Start's Begin! button, which the script answers with setWorldBuilder(false): the player is
+		// done, told to the game core as every other purchase is (ADVANCEDSTARTACTION_EXIT, which nothing in
+		// the core or the scripts sends for a human). It ends the mode (setInAdvancedStart) when it is carried out.
+		if (!bTurnOn && m_advancedStart)
+		{
+			CvMessageControl::getInstance().sendAdvancedStartAction(ADVANCEDSTARTACTION_EXIT, GC.getGame().getActivePlayer(), -1, -1, -1, true);
+			return;
+		}
 		m_worldBuilder = bTurnOn;
 		if (bTurnOn)
 		{
 			m_showBeforeWorldBuilder = m_show;
-			m_show = INTERFACE_HIDE_ALL;
+			// (the original's, logged on Windows: in the WorldBuilder only the minimap stays, bare in its
+			// corner, and nothing is selected any more)
+			// (in Advanced Start INTERFACE_ADVANCED_START, logged on Windows: the minimap with its buttons and
+			// the scores too)
+			m_show = m_advancedStart ? INTERFACE_ADVANCED_START : INTERFACE_MINIMAP_ONLY;
+			clearSelectionList();
 		}
 		else
 			m_show = m_showBeforeWorldBuilder;
@@ -771,8 +789,10 @@ namespace oc4::host
 		CvGame& game = GC.getGame();
 		if (bTurnOn)
 		{
-			game.updateDebugModeCache();
-			m_debugForWorldBuilder = !game.isDebugMode();
+			if (!m_advancedStart)
+				game.updateDebugModeCache();
+			// (not in Advanced Start: there the original logs 0)
+			m_debugForWorldBuilder = !m_advancedStart && !game.isDebugMode();
 			if (m_debugForWorldBuilder)
 				game.toggleDebugMode();
 		}
@@ -800,9 +820,23 @@ namespace oc4::host
 		}
 	}
 
+	void Interface::setInAdvancedStart(bool bAdvancedStart)
+	{
+		if (bAdvancedStart == m_advancedStart)
+			return;
+		m_advancedStart = bAdvancedStart;
+		m_endTurnMessage = m_forcePopup = false; // (nor "Press <ENTER>" over the buying)
+		m_dirty.set();
+		if (!bAdvancedStart)
+			setWorldBuilder(false);
+	}
+
 	void Interface::toggleInterface(InterfaceVisibility eHidden)
 	{
-		m_show = m_show == eHidden ? INTERFACE_SHOW : eHidden;
+		if (m_advancedStart)
+			return; // (Ctrl+I changes nothing in Advanced Start: logged in the original on Windows)
+		// (in the WorldBuilder either key first brings the whole interface back, as the original's on Windows)
+		m_show = m_show == eHidden || m_show == INTERFACE_MINIMAP_ONLY ? INTERFACE_SHOW : eHidden;
 		m_dirty.set();
 	}
 
@@ -1293,6 +1327,12 @@ namespace oc4::host
 	{
 		if (!pInfo)
 			return;
+		// (the game goes on by itself, the AI in the player's place: a wonder's movie, a tech's splash would hold it up)
+		if (gDLL->GetAutorun())
+		{
+			delete pInfo;
+			return;
+		}
 		const PlayerTypes player = ePlayer == NO_PLAYER ? GC.getGame().getActivePlayer() : ePlayer;
 		if (std::getenv("OC4_PLAY_LOG"))
 			std::printf("  popup %d queued for player %d\n", int(pInfo->getButtonPopupType()), int(player));
@@ -1325,6 +1365,8 @@ namespace oc4::host
 
 	void Interface::queuePopup(Popup popup, bool front)
 	{
+		if (gDLL->GetAutorun()) // (as addPopup's)
+			return;
 		Queued q{ nullptr, popup.player == NO_PLAYER ? GC.getGame().getActivePlayer() : popup.player, std::make_unique<Popup>(std::move(popup)) };
 		q.ready->player = q.player;
 		if (std::getenv("OC4_PLAY_LOG"))
@@ -1350,6 +1392,7 @@ namespace oc4::host
 		{
 			std::lock_guard lock(m_shownMutex);
 			m_shown.clear();
+			m_places.clear();
 			m_waiting.clear();
 		}
 		m_minimapBase.clear();
@@ -1366,7 +1409,7 @@ namespace oc4::host
 		m_interfaceMode = INTERFACEMODE_SELECTION;
 		m_dirty.set();
 		m_show = INTERFACE_SHOW;
-		m_worldBuilder = false;
+		m_worldBuilder = m_advancedStart = false;
 		m_debugForWorldBuilder = false; // (the next game's core starts out of debug mode)
 		m_showBeforeWorldBuilder = INTERFACE_SHOW;
 		m_cities.clear();
@@ -1610,6 +1653,10 @@ namespace oc4::host
 		if (const Popup::Item* clicked = at(item, Kind::Button))
 		{
 			a.button = clicked->id;
+			// (the game menu's "are you sure": CvDLLButtonPopup::OnOkClicked's 2 retires, 4 is the WorldBuilder)
+			if (p.info && p.info->getButtonPopupType() == BUTTONPOPUP_CONFIRM_MENU && a.button == 0 && (p.info->getData1() == 2 || p.info->getData1() == 4) &&
+				beforeRetire)
+				beforeRetire();
 			// The button's own action first (train this, research that), as a widget does.
 			if (clicked->widget.m_eWidgetType != WIDGET_GENERAL)
 			{

@@ -36,6 +36,10 @@
 
 #include <DirectXMath.h>
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <thread>
@@ -192,6 +196,7 @@ namespace oc4::render
 			float distance = 0, pitch = 0, yaw = 0, tilt = 0;
 			float turn = 0; // (the turn drawn on top of yaw: the zoom's and the game's)
 			float centre = kMapCentre; // where on the screen the target is drawn (Camera::centreUp)
+			float cityFov = 0; // (0 the map's field of view, 1 the city screen's: fitFov)
 		};
 		// A flight of the camera from one view to another (into the city screen and out again).
 		struct Glide
@@ -200,6 +205,7 @@ namespace oc4::render
 			float t = 0, seconds = 0;
 		};
 		std::optional<Glide> glide;
+		float cityFov = 0; // View::cityFov, now
 		// Where the game told the camera to look (the next unit, a city, a click on the map), as the
 		// original's: from where it is, the rest of the way shrinking by e^-6 a second (most of
 		// it in the first half second, no easing in), or at once from farther than
@@ -296,6 +302,7 @@ namespace oc4::render
 		bool busy = false; // the game runs on another thread: nothing asked of it
 		bool edgeScroll = false;
 		int maxFrameRate = 0; // (0: no cap)
+		int renderScale = 100; // (the map's per cent of the window's width and height)
 		std::chrono::steady_clock::time_point nextFrame{};
 		std::function<bool(int, int, int)> uiWheel; // the screens' (a table or list scrolled)
 		bool downOnPopup = false;
@@ -459,7 +466,14 @@ namespace oc4::render
 		{
 			const float w = float(renderer->width()), h = std::max(float(renderer->height()), 1.0f);
 			const float diagonal = std::clamp(view->map().cameraFov, 10.0f, 120.0f) * 3.14159265f / 180;
-			camera.fovY = 2 * std::atan(std::tan(diagonal / 2) * h / std::hypot(w, h));
+			// (our own, not the original's: on a screen wider than 21:9 the city's outer rows of plots lie
+			// under the city screen's panels, where they cannot be clicked. There it sees as far up and
+			// down as at 3840x1620, the widest the original was seen at, all five rows clear; up to
+			// that the view is the original's.)
+			if (!glide)
+				cityFov = cityView ? 1.0f : 0.0f;
+			const float tall = std::hypot(w / h, 1.0f), across = tall + (std::min(tall, std::hypot(3840.0f / 1620, 1.0f)) - tall) * cityFov;
+			camera.fovY = 2 * std::atan(std::tan(diagonal / 2) / across);
 			// (what the camera looks at is drawn above the window's middle: mapCentre, or the city
 			// screen's kCityCentre; a glide between them moves it along)
 			if (!glide)
@@ -573,7 +587,7 @@ namespace oc4::render
 			return a + (b - a) * fy;
 		}
 
-		View currentView() const { return { camera.target, camera.distance, camera.pitch, yaw, tilt, camera.yaw - yaw, camera.centreUp }; }
+		View currentView() const { return { camera.target, camera.distance, camera.pitch, yaw, tilt, camera.yaw - yaw, camera.centreUp, cityFov }; }
 
 		// The camera flies to the view: closer or farther evenly by ratio (a zoom), across the
 		// shorter way round a wrapping map, turning the shorter way, easing in and out.
@@ -607,6 +621,7 @@ namespace oc4::render
 			yaw = mix(g.from.yaw, g.to.yaw);
 			camera.yaw = yaw + mix(g.from.turn, g.to.turn);
 			camera.centreUp = mix(g.from.centre, g.to.centre);
+			cityFov = mix(g.from.cityFov, g.to.cityFov);
 			tilt = g.to.tilt;
 			if (g.t >= 1)
 			{
@@ -624,7 +639,7 @@ namespace oc4::render
 				beforeCity = glide ? glide->to : currentView();
 			cityView = true;
 			View to{ plotPoint(float(x) + 0.5f, float(y) + 0.5f), std::max(view->map().cameraCityDistance, 5 * plot()),
-				std::numbers::pi_v<float> / 2, -std::numbers::pi_v<float> / 2, 0, 0, kCityCentre };
+				std::numbers::pi_v<float> / 2, -std::numbers::pi_v<float> / 2, 0, 0, kCityCentre, 1 };
 			glideTo(to);
 		}
 
@@ -1405,8 +1420,8 @@ namespace oc4::render
 			{
 				if (k == key::Back)
 					popup.character(L'\b');
-				// (until Tab starts the keyboard's choice the arrows pan the map under it, as the
-				// original's do: handleHeldKeys)
+				// (they choose at once among buttons, as in the original's game menu; in a popup without any,
+				// the arrows pan the map under it until Tab starts the choice: handleHeldKeys)
 				if (isArrow(k) && !popup.keyboardChoice())
 					return;
 				popup.key(k == key::Tab && shift ? key::Up : k);
@@ -1861,7 +1876,7 @@ namespace oc4::render
 					move += right * -1;
 			}
 			// The mouse at the window's edge scrolls the map that way, as the original's does.
-			if (float fx = 0, fy = 0; edgeScroll && !popup.active() && SDL_GetMouseFocus() == window)
+			if (float fx = 0, fy = 0; edgeScroll && mouseX >= 0 && !popup.active() && SDL_GetMouseFocus() == window)
 			{
 				SDL_GetMouseState(&fx, &fy);
 				const float density = SDL_GetWindowPixelDensity(window);
@@ -1935,13 +1950,15 @@ namespace oc4::render
 					m.used = true;
 					continue;
 				}
-				if (it.kind != UiItem::Kind::Model || it.texture.empty())
+				if (it.kind != UiItem::Kind::Model || (it.texture.empty() && !it.modelMenu))
 					continue;
 				Shown& m = models[modelKey(it)];
 				if (!m.view)
 				{
 					m.view = std::make_unique<ModelView>(*renderer, resolver, it.texture, it.texture2, it.modelTilt, it.modelTurn, it.modelScale, it.modelAnimated,
-						it.modelLayers, nullptr, it.modelScene, false, it.modelSceneView, it.modelClip);
+						it.modelLayers, nullptr, it.modelScene, it.modelMenu, it.modelSceneView, it.modelClip);
+					if (it.modelMenu)
+						m.view->fillWidth();
 					if (m.view && !it.modelShadow.empty())
 						m.view->setShadow(resolver, it.modelShadow, it.modelShadowNode, it.modelShadowScale);
 				}
@@ -2136,6 +2153,7 @@ namespace oc4::render
 			// the team's map is centred)
 			// (a movie playing with the Movie Quality low: no map behind it, black, as the original)
 			const bool mapShown = !(lowMovieQuality && !movies.empty());
+			renderer->setSceneScale(renderScale / 100.0f);
 			renderer->beginFrame(camera, Vec3{ 0, 0, 0 });
 			view->options.cityScreen = cityView;
 			view->options.yields = cityView || layers.yields;
@@ -3233,9 +3251,9 @@ namespace oc4::render
 			{
 				screenPixelsFor = { s.version, mapVersion };
 				const bool sameMap = W == map.width && H == map.height;
-				screenPixels = s.terrain && sameMap ? view->territoryMinimap(s.territory, s.wholeMap) : std::vector<uint8_t>();
+				screenPixels = s.terrain && sameMap && !s.picture ? view->territoryMinimap(s.territory, s.wholeMap) : std::vector<uint8_t>();
 				screenPixels.resize(size_t(W) * H * 4, 0);
-				if (!s.terrain || !sameMap)
+				if (!s.picture && (!s.terrain || !sameMap))
 					for (size_t i = 3; i < screenPixels.size(); i += 4)
 						screenPixels[i] = 255;
 				for (size_t i = 0; i < s.colors.size() && i < size_t(W) * H; ++i)
@@ -3252,7 +3270,9 @@ namespace oc4::render
 					}
 			}
 			overlay->rect(x0, y0, x1, y1, { 0, 0, 0 }, 1);
-			if (const auto& ground = minimapGround[s.wholeMap].target.color; ground && s.terrain && W == map.width && H == map.height)
+			if (s.picture)
+				overlay->image(2, *s.picture, s.pictureSize, s.pictureSize, s.pictureVersion, x0, y0, x1, y1);
+			else if (const auto& ground = minimapGround[s.wholeMap].target.color; ground && s.terrain && W == map.width && H == map.height)
 				overlay->bitmap(ground.get(), x0, y0, x1, y1, 1);
 			overlay->image(1, screenPixels, uint32_t(W), uint32_t(H), (s.version << 24) ^ mapVersion, x0, y0, x1, y1);
 			// (the flashing plots: each its own square, from nothing to its whole colour and back in
@@ -3322,7 +3342,12 @@ namespace oc4::render
 				const auto period = std::chrono::nanoseconds(1'000'000'000LL / maxFrameRate);
 				const auto done = std::chrono::steady_clock::now();
 				if (done < nextFrame)
+#ifdef __EMSCRIPTEN__
+					// (the page's own thread cannot sleep: it would only wait busily)
+					emscripten_sleep(unsigned(std::chrono::ceil<std::chrono::milliseconds>(nextFrame - done).count()));
+#else
 					std::this_thread::sleep_until(nextFrame);
+#endif
 				nextFrame = std::max(nextFrame, done - period) + period;
 			}
 		}
@@ -3489,9 +3514,11 @@ namespace oc4::render
 		return std::filesystem::path(std::u8string(picked.file.begin(), picked.file.end()));
 	}
 
-	void MapWindow::setMap(const MapSnapshot& snapshot, int focusX, int focusY)
+	void MapWindow::setMap(const MapSnapshot& snapshot, int focusX, int focusY, bool first)
 	{
 		m->view->setMap(snapshot);
+		if (first)
+			m->view->settleFog();
 		if (!m->framed && !m->view->empty())
 		{
 			m->framed = true;
@@ -3805,6 +3832,7 @@ namespace oc4::render
 	}
 	void MapWindow::setEdgeScroll(bool on) { m->edgeScroll = on; }
 	void MapWindow::setMaxFrameRate(int fps) { m->maxFrameRate = std::clamp(fps, 0, 1000); }
+	void MapWindow::setRenderScale(int percent) { m->renderScale = std::clamp(percent, 25, 100); }
 	void MapWindow::setSoundHandler(std::function<void(const std::string& tag, float x, float y)> handler)
 	{
 		if (m->view)

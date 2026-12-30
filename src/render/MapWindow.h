@@ -32,9 +32,9 @@
 
 namespace oc4::render
 {
+	class MapView;
 	// Where a model's landscape is seen from (ModelView.cpp's kSceneCameras, in this order).
 	enum class SceneView { Land, LandUnit, Sea, SeaUnit, Coast, Sky };
-	class MapView;
 
 	class MapWindow
 	{
@@ -49,7 +49,8 @@ namespace oc4::render
 		// cancelled or there is no window. The window waits meanwhile.
 		std::optional<std::filesystem::path> pickFile(const char* filterName, const char* extensions);
 		// The first map frames the camera on the active player's capital (focusX/Y) or the middle.
-		void setMap(const MapSnapshot& snapshot, int focusX = -1, int focusY = -1);
+		// first: a game's first map, whose fog of war is there at once (it fades to later changes).
+		void setMap(const MapSnapshot& snapshot, int focusX = -1, int focusY = -1, bool first = false);
 		// The game left for the main menu: the window stays, empty, as before the first game; the
 		// next game's setMap frames its own start.
 		void clearMap();
@@ -203,6 +204,7 @@ namespace oc4::render
 				bool checked = false;
 				float width = 0, height = 0; // a picture: the size it is asked at (0: its own)
 				bool centred = false;        // a button: its text centred on it
+				bool enabled = true;         // a button: whether it can be chosen (an event's choice the player cannot take cannot)
 				int spinStep = 0, spinMin = 0, spinMax = 0; // an edit box that is a spin box: its arrows' step, its bounds
 			};
 			uint64_t serial = 0; // another popup when it changes
@@ -236,6 +238,9 @@ namespace oc4::render
 		void setEdgeScroll(bool on);
 		// At most this many frames a second (CivilizationIV.ini's SetMaxFrameRate; 0: no cap).
 		void setMaxFrameRate(int fps);
+		// Map resolution: the map drawn at this per cent of the window's width and height and
+		// stretched over it (Renderer::setSceneScale); the interface keeps the window's pixels.
+		void setRenderScale(int percent);
 		// The map's view, for the debug mode's windows.
 		MapView& mapView();
 		// Each terrain's colour on the minimap (BGRA8), by terrain type; empty before the first map.
@@ -263,7 +268,7 @@ namespace oc4::render
 			enum class Kind : uint8_t
 			{
 				Panel, Image, ImageButton, Button, CheckBox, Label, Text, Multiline, Bar, Line, Header, Cell, Dropdown, EndTurnText,
-				EndTurnButton, Minimap, Graphic, Separator, Edit, Slider, Flag, Scrollbar, Leaderhead, Model, Movie,
+				EndTurnButton, Minimap, Graphic, Separator, Edit, Slider, Graph, Flag, Scrollbar, Leaderhead, Model, Movie,
 				Row, // a table's or list box's row, under its cells (flags 1: an Alt_ one; state: selected; flags 2: the table's background)
 				Plot
 			};
@@ -287,6 +292,11 @@ namespace oc4::render
 			Color color{};
 			float alpha = 1;
 			float barStart = 0, barPercent = 0; // (a scroll bar's: where its grip starts, how long it is, as parts of it)
+			// A graph's filled layers (BGRA8), in the middle of its box, and its labels, under it and up its left side.
+			std::shared_ptr<const std::vector<uint8_t>> picture;
+			int pictureWidth = 0, pictureHeight = 0;
+			uint64_t pictureVersion = 0;
+			std::wstring labelX, labelY;
 			bool barLast = false; // a stacked bar's last part (its rim goes over them all)
 			// A slider (style "v" or "h", then "down"/"up" for the side the theme's fill is on):
 			// barStart is where its grip is along it (0 top / left .. 1); it follows the mouse
@@ -304,6 +314,7 @@ namespace oc4::render
 			// ... or its KFM's clips as layers ("camera=<node>;<event code>:<e|l|o>;...", see
 			// ModelView): the spaceship screen's launch pad.
 			std::string modelLayers;
+			bool modelMenu = false;   // the opening menu's scene, behind it all
 			std::string modelScene;   // the landscape it stands in (a NIF), "": on nothing
 			int modelSceneView = 0;   // ... and where that is seen from (a SceneView)
 			std::string modelShadow, modelShadowNode; // a unit's shadow on that ground (a NIF, its art's), under this node
@@ -336,6 +347,11 @@ namespace oc4::render
 				uint32_t color = 0;
 			};
 			std::vector<Flash> flashes;
+			// The land as a picture instead of the map's own (a replay's from the Hall of Fame keeps one):
+			// pictureSize pixels square, BGRA8, north up.
+			std::shared_ptr<const std::vector<uint8_t>> picture;
+			uint32_t pictureSize = 0;
+			uint64_t pictureVersion = 0;
 			uint64_t version = 0; // another one when it changes
 		};
 		void setScreenMinimap(ScreenMinimap minimap);

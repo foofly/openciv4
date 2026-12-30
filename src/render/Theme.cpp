@@ -243,6 +243,7 @@ namespace oc4::render
 				{ "PANEL_STYLE_CITY_COLUMNL", "Panel_City_ColumnL_Style" }, { "PANEL_STYLE_CITY_COLUMNC", "Panel_City_ColumnC_Style" },
 				{ "PANEL_STYLE_CITY_COLUMNR", "Panel_City_ColumnR_Style" }, { "PANEL_STYLE_CITY_TITLE", "Panel_City_Title_Style" },
 				{ "PANEL_STYLE_DAWN", "Panel_Dawn_Style" }, { "PANEL_STYLE_DAWNTOP", "Panel_DawnTop_Style" },
+				{ "__mainStart", "Panel_MainStart_Style" }, // (the opening menu's own, which no enum names)
 				{ "PANEL_STYLE_DAWNBOTTOM", "Panel_DawnBottom_Style" }, { "PANEL_STYLE_MAIN", "Panel_Main_Style" },
 				{ "PANEL_STYLE_MAIN_BLACK25", "Panel_Black25_Style" }, { "PANEL_STYLE_MAIN_BLACK50", "Panel_Black50_Style" },
 				{ "PANEL_STYLE_MAIN_WHITE", "Panel_WhitePanel_Style" }, { "PANEL_STYLE_MAIN_WHITETAB", "Panel_WhiteTab_Style" },
@@ -443,7 +444,8 @@ namespace oc4::render
 				const std::string word = r.next().text;
 				if (word == "include" || word == "resource_path")
 				{
-					const Token file = r.next();
+					Token file = r.next();
+					std::ranges::replace(file.text, '\\', '/'); // ("Mods\AdvCiv\Resource": a separator on Windows only)
 					r.take(';');
 					if (word == "include")
 						include(dir, file.text, depth);
@@ -641,6 +643,12 @@ namespace oc4::render
 				std::vector<fs::path> where{ resources / rel };
 				for (const fs::path& root : roots)
 					where.push_back(root / "Resource" / rel);
+				// A mod's theme may name the game's own pictures from where the mod lies in the game,
+				// Beyond the Sword/Mods/<mod>/Resource (AdvCiv: "../../../../Resource/Civ4/..."); a mod
+				// in another folder means the same ones.
+				if (rel.starts_with("../"))
+					for (const fs::path& root : roots)
+						where.push_back((root / "Mods" / "mod" / "Resource" / rel).lexically_normal());
 				for (const fs::path& file : where)
 				{
 					std::ifstream in(file, std::ios::binary);
@@ -1172,6 +1180,12 @@ namespace oc4::render
 		if (slot)
 			out.picture = slot.get();
 		return out;
+	}
+
+	Theme::Bitmap Theme::picture(const std::string& path)
+	{
+		const Picture* p = m->picture(path, nullptr, 1);
+		return p ? Bitmap{ p, 0, 0, float(p->width), float(p->height) } : Bitmap{};
 	}
 
 	Theme::Bitmap Theme::glow(const Bitmap& b, Color c)

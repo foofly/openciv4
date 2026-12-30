@@ -29,6 +29,8 @@ SPIRV_CROSS = (f"SPIRV-Cross-vulkan-sdk-{SHADER_SDK}.tar.gz", f"https://codeload
 GLSLANG = (f"glslang-vulkan-sdk-{SHADER_SDK}.tar.gz", f"https://codeload.github.com/KhronosGroup/glslang/tar.gz/refs/tags/vulkan-sdk-{SHADER_SDK}", "cda24ec765e6d2845d106b7caa593f34127195a88524cf87821ff0088fb6edec", f"glslang-vulkan-sdk-{SHADER_SDK}")
 SPIRV_TOOLS = (f"SPIRV-Tools-vulkan-sdk-{SHADER_SDK}.tar.gz", f"https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/refs/tags/vulkan-sdk-{SHADER_SDK}", "e6c83a215538fbfd265ccf398d3877985055df1273dbed73912bd05307664688", f"SPIRV-Tools-vulkan-sdk-{SHADER_SDK}")
 SPIRV_HEADERS = (f"SPIRV-Headers-vulkan-sdk-{SHADER_SDK}.tar.gz", f"https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/refs/tags/vulkan-sdk-{SHADER_SDK}", "5b3a0d099f5c7649e29c0938476c462e71d66ad89a0bde42fa1ba3eb476956c9", f"SPIRV-Headers-vulkan-sdk-{SHADER_SDK}")
+# For the WebAssembly build's movies (tools/wasm/build-ffmpeg.sh).
+FFMPEG = ("ffmpeg-8.0.tar.xz", "https://ffmpeg.org/releases/ffmpeg-8.0.tar.xz", "b2751fccb6cc4c77708113cd78b561059b6fa904b24162fa0be2d60273d27b8e", "ffmpeg-8.0")
 
 
 def download(name, url, digest):
@@ -63,6 +65,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shader-tools", action="store_true")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 2, 8))
+    parser.add_argument("--sources-only", action="store_true", help="fetch the sources, build no Python (the WebAssembly build)")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -79,6 +82,9 @@ def main():
     installed_mp3 = EXTERNAL / "dr_libs/dr_mp3.h"
     if not installed_mp3.exists() or installed_mp3.read_bytes() != mp3.read_bytes():
         installed_mp3.write_bytes(mp3.read_bytes())
+    if args.sources_only:
+        unpack(FFMPEG)
+        return
     prefix = EXTERNAL / "python27"
     marker = prefix / ".oc4-complete"
     build_config = "Python-2.7.18 shared ucs4 gnu17 v1\n"

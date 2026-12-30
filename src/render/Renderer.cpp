@@ -9,6 +9,17 @@
 #endif
 
 #include <SDL3/SDL_init.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+
+// Until the browser takes the next frame. A hidden page is given none: a timer ends the wait there, and the game (and who plays along) goes on.
+EM_ASYNC_JS(void, waitForScreen, (), {
+	await new Promise(go => {
+		const late = setTimeout(go, document.hidden ? 0 : 100);
+		requestAnimationFrame(() => { clearTimeout(late); setTimeout(go); });
+	});
+});
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -27,18 +38,23 @@ namespace oc4::render
 {
 	namespace
 	{
-#ifdef __APPLE__
-		struct MslShader
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+		// Metal and WebGPU: the same HLSL as text, translated ahead of time by tools/shaders/gen_msl.py and gen_wgsl.py.
+		struct TranslatedShader
 		{
 			const char* file;
 			const char* entry;
 			const char* source;
 		};
-		const MslShader kMslShaders[] = {
+		const TranslatedShader kTranslatedShaders[] = {
+#ifdef __APPLE__
 #include "MslShaders.inc"
+#else
+#include "WgslShaders.inc"
+#endif
 		};
 #endif
-#if defined(OC4_SPIRV_SHADERS) || defined(__linux__)
+#ifdef OC4_SPIRV_SHADERS
 		// Vulkan, chosen with OC4_GPU=vulkan (macOS through MoltenVK, or Windows): the same HLSL, translated
 		// ahead of time by tools/shaders/gen_spirv.py.
 		struct SpirvShader
@@ -52,14 +68,14 @@ namespace oc4::render
 
 		bool useVulkan()
 		{
-#ifdef __linux__
-			return true;
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+			return true; // Linux: Vulkan is the only GPU backend with shaders
 #else
 			const char* gpu = std::getenv("OC4_GPU");
 			return gpu && std::strcmp(gpu, "vulkan") == 0;
 #endif
 		}
-#elif !defined(_WIN32) && !defined(__APPLE__)
+#elif !defined(_WIN32) && !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
 #error "Linux draws through Vulkan only: configure with -DOC4_SPIRV_SHADERS=ON"
 #endif
 		constexpr char kShaderBody[] = R"hlsl(
@@ -137,11 +153,12 @@ float fogAt(float2 xy)
 		int2 m = q - int2(float2(size) * floor((float2(q) + 0.5) / float2(size)));
 		q.x = (wrap & 1) ? m.x : clamp(q.x, 0, size.x - 1);
 		q.y = (wrap & 2) ? m.y : clamp(q.y, 0, size.y - 1);
-		const uint a = uint(round(fogPlots.Load(int3(q, 0)).a * 65535.0));
-		k[i] = float2((a & 4) ? 1 : 0, (a & 8) ? 1 : 0);
+		// (as the terrain's fogKnown)
+		const float shade = fogPlots.Load(int3(q, 0)).b;
+		k[i] = float2(saturate(shade / max(wasVisible, 0.0001)), saturate((shade - wasVisible) / max(1 - wasVisible, 0.0001)));
 	}
 	const float2 v = lerp(lerp(k[0], k[1], w.x), lerp(k[2], k[3], w.x), w.y);
-	return v.x * lerp(0.55, 1, v.y);
+	return v.x * lerp(wasVisible, 1, v.y);
 }
 
 float2 uvXform(float4 rows[2], float2 uv) { float3 h = float3(uv, 1); return float2(dot(rows[0].xyz, h), dot(rows[1].xyz, h)); }
@@ -485,7 +502,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 			XMFLOAT4 globe;
 			XMFLOAT4 globeMap;
 			XMFLOAT3 unitLightDir;
-			float pad4;
+			float wasVisible;
 			XMFLOAT3 unitLightColor;
 			float pad5;
 			XMFLOAT3 unitAmbientLight;
@@ -683,13 +700,15 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		// (the GPU devices are the video subsystem's, with a window or without)
 		if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
 			fail("SDL_InitSubSystem");
-#if defined(OC4_SPIRV_SHADERS) || defined(__linux__)
+#ifdef OC4_SPIRV_SHADERS
 		if (useVulkan())
 			m_device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, debug, "vulkan");
 		else
 #endif
 #ifdef __APPLE__
 		m_device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, debug, nullptr);
+#elif defined(__EMSCRIPTEN__)
+		m_device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_PRIVATE, debug, "webgpu"); // (WGSL text, src/render/webgpu)
 #elif defined(_WIN32)
 		m_device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_DXBC, debug, nullptr);
 #else
@@ -698,12 +717,14 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		if (!m_device)
 			fail("SDL_CreateGPUDevice");
 		if (const char* driver = SDL_GetGPUDeviceDriver(m_device); driver && std::string_view(driver) == "direct3d12")
-			m_rowAlign = 256;
+			m_rowAlign = 256, m_samplerHeap = true;
 #ifdef OC4_SPIRV_SHADERS
 		std::printf("  GPU driver: %s\n", SDL_GetGPUDeviceDriver(m_device));
 #endif
 		if (m_window && !SDL_ClaimWindowForGPUDevice(m_device, m_window))
 			fail("SDL_ClaimWindowForGPUDevice");
+		// (Firefox has no such format, 162 on Windows: asking for one ended the program before its first picture)
+		m_wideRgba16 = !SDL_GPUTextureSupportsFormat(m_device, toSdl(TextureFormat::RGBA16), SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
 		if (!SDL_GPUTextureSupportsFormat(m_device, m_depthFormat, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
 			m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
 		createTargets();
@@ -713,7 +734,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 	Renderer::~Renderer()
 	{
 		if (m_cmd)
-			SDL_SubmitGPUCommandBuffer(m_cmd);
+			submit(m_cmd);
 		SDL_WaitForGPUIdle(m_device);
 		for (SDL_GPUFence* fence : m_unshown)
 			SDL_ReleaseGPUFence(m_device, fence);
@@ -773,7 +794,69 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 			fail("SDL_CreateGPUTexture(depth)");
 		m_depth = std::make_shared<GpuImage>(m_device, depth);
 		m_target = { m_color->texture, m_depth->texture, m_width, m_height };
+		createSceneTargets();
 		createSampleTargets();
+	}
+
+	void Renderer::createSceneTargets()
+	{
+		m_sceneColor.reset();
+		m_sceneDepth.reset();
+		m_sceneWidth = m_width, m_sceneHeight = m_height;
+		if (m_sceneScale >= 1)
+			return;
+		const uint32_t w = std::max(1u, uint32_t(std::lround(float(m_width) * m_sceneScale))), h = std::max(1u, uint32_t(std::lround(float(m_height) * m_sceneScale)));
+		SDL_GPUTextureCreateInfo ci{};
+		ci.type = SDL_GPU_TEXTURETYPE_2D;
+		ci.format = colorFormat();
+		ci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+		ci.width = w;
+		ci.height = h;
+		ci.layer_count_or_depth = 1;
+		ci.num_levels = 1;
+		SDL_GPUTexture* color = SDL_CreateGPUTexture(m_device, &ci);
+		ci.format = m_depthFormat;
+		ci.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+		SDL_GPUTexture* depth = color ? SDL_CreateGPUTexture(m_device, &ci) : nullptr;
+		if (!color || !depth)
+		{
+			if (color)
+				SDL_ReleaseGPUTexture(m_device, color);
+			m_sceneScale = 1; // (none: drawn at the window's size)
+			return;
+		}
+		m_sceneColor = std::make_shared<GpuImage>(m_device, color);
+		m_sceneColor->width = w, m_sceneColor->height = h;
+		m_sceneDepth = std::make_shared<GpuImage>(m_device, depth);
+		m_sceneWidth = w, m_sceneHeight = h;
+	}
+
+	Renderer::Target Renderer::mainTarget() const
+	{
+		if (m_inScene && m_sceneColor)
+			return { m_sceneColor->texture, m_sceneDepth->texture, m_sceneWidth, m_sceneHeight };
+		return { m_color->texture, m_depth->texture, m_width, m_height };
+	}
+
+	void Renderer::endScene()
+	{
+		if (!m_inScene)
+			return;
+		if (m_clearColor || m_clearDepth)
+			pass();
+		m_inScene = false;
+		if (!m_sceneColor)
+			return; // (drawn into the window's target already)
+		endPass();
+		SDL_GPUBlitInfo blit{};
+		blit.source = { m_sceneColor->texture, 0, 0, 0, 0, m_sceneWidth, m_sceneHeight };
+		blit.destination = { m_color->texture, 0, 0, 0, 0, m_width, m_height };
+		blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+		blit.filter = SDL_GPU_FILTER_LINEAR;
+		SDL_BlitGPUTexture(commands(), &blit);
+		m_target = { m_color->texture, m_depth->texture, m_width, m_height };
+		m_clearColor = false;
+		m_clearDepth = true;
 	}
 
 	SDL_GPUSampleCount Renderer::sampleCount(uint32_t samples)
@@ -798,8 +881,8 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		ci.type = SDL_GPU_TEXTURETYPE_2D;
 		ci.format = colorFormat();
 		ci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-		ci.width = m_width;
-		ci.height = m_height;
+		ci.width = m_sceneColor ? m_sceneWidth : m_width; // (render scale: the map's target's size)
+		ci.height = m_sceneColor ? m_sceneHeight : m_height;
 		ci.layer_count_or_depth = 1;
 		ci.num_levels = 1;
 		ci.sample_count = sampleCount(m_samples);
@@ -815,7 +898,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 			return;
 		}
 		m_msColor = std::make_shared<GpuImage>(m_device, color);
-		m_msColor->width = m_width, m_msColor->height = m_height;
+		m_msColor->width = ci.width, m_msColor->height = ci.height;
 		m_msDepth = std::make_shared<GpuImage>(m_device, depth);
 	}
 
@@ -824,18 +907,20 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		if (width == 0 || height == 0 || (width == m_width && height == m_height))
 			return;
 		endPass();
-		const bool main = m_target.color == m_color->texture;
+		const bool main = m_target.color == m_color->texture || m_target.color == sceneColor();
 		m_width = width;
 		m_height = height;
 		createTargets();
 		if (!main)
 			m_target = {};
+		else
+			m_target = mainTarget();
 	}
 
 	SDL_GPUShader* Renderer::compile(std::string_view source, const char* name, const char* entry, SDL_GPUShaderStage stage, uint32_t samplers,
 		uint32_t storageBuffers, uint32_t uniformBuffers) const
 	{
-#if defined(OC4_SPIRV_SHADERS) || defined(__linux__)
+#ifdef OC4_SPIRV_SHADERS
 		if (useVulkan())
 		{
 			(void)source;
@@ -860,21 +945,23 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 			return shader;
 		}
 #endif
-#if defined(__APPLE__) || defined(_WIN32)
-#ifdef __APPLE__
-		// Metal: the same HLSL, translated ahead of time by tools/shaders/gen_msl.py.
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
 		(void)source;
-		const MslShader* msl = nullptr;
-		for (const MslShader& candidate : kMslShaders)
+		const TranslatedShader* translated = nullptr;
+		for (const TranslatedShader& candidate : kTranslatedShaders)
 			if (std::strcmp(candidate.file, name) == 0 && std::strcmp(candidate.entry, entry) == 0)
-				msl = &candidate;
-		if (!msl)
-			throw std::runtime_error(std::format("{} {}: no Metal translation (run tools/shaders/gen_msl.py)", name, entry));
+				translated = &candidate;
+		if (!translated)
+			throw std::runtime_error(std::format("{} {}: no translation (run tools/shaders/gen_msl.py or gen_wgsl.py)", name, entry));
 		SDL_GPUShaderCreateInfo ci{};
-		ci.code = reinterpret_cast<const Uint8*>(msl->source);
-		ci.code_size = std::strlen(msl->source);
+		ci.code = reinterpret_cast<const Uint8*>(translated->source);
+		ci.code_size = std::strlen(translated->source);
 		ci.entrypoint = entry;
+#ifdef __APPLE__
 		ci.format = SDL_GPU_SHADERFORMAT_MSL;
+#else
+		ci.format = SDL_GPU_SHADERFORMAT_PRIVATE;
+#endif
 #elif !defined(_WIN32)
 		(void)source;
 		SDL_GPUShaderCreateInfo ci{}; // (unreachable: useVulkan() is always true on Linux)
@@ -900,9 +987,6 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		if (!shader)
 			throw std::runtime_error(std::format("{} {}: {}", name, entry, SDL_GetError()));
 		return shader;
-#else
-		throw std::runtime_error("Vulkan shader path unavailable");
-#endif
 	}
 
 	void Renderer::createPipelines()
@@ -931,7 +1015,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		const float zero = 0;
 		const std::span<const uint8_t> heights(reinterpret_cast<const uint8_t*>(&zero), 4);
 		m_noHeights = createTexture(1, 1, 1, 1, TextureFormat::R32Float, std::span(&heights, 1));
-		const uint16_t seen[4]{ 0, 0, 0, 0xC };
+		const uint16_t seen[4]{ 0, 0, 0xFFFF, 0 };
 		const std::span<const uint8_t> plots(reinterpret_cast<const uint8_t*>(seen), 8);
 		m_noPlots = createTexture(1, 1, 1, 1, TextureFormat::RGBA16, std::span(&plots, 1));
 	}
@@ -1023,10 +1107,25 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		return m_cmd;
 	}
 
+	void Renderer::submit(SDL_GPUCommandBuffer* cmd)
+	{
+		if (!SDL_SubmitGPUCommandBuffer(cmd))
+			refused();
+	}
+
+	// What was sent to the card with a refused frame is lost (pictures, letters), so the log says it: the first few.
+	void Renderer::refused()
+	{
+		if (++m_refused <= 5)
+			std::fprintf(stderr, "the graphics card's driver refused a frame: %s\n", SDL_GetError());
+	}
+
 	bool Renderer::reserveSamplers(uint32_t count)
 	{
 		constexpr uint32_t kSamplerHeap = 2048; // (SDL's D3D12 SAMPLER_GPU_DESCRIPTOR_COUNT)
-		if (m_samplersUsed + count < kSamplerHeap)
+		// (only that backend has the heap: elsewhere a new command buffer and pass every 256 models was work for
+		// nothing, in the browser a twentieth of the main thread's time for a picture)
+		if (!m_samplerHeap || m_samplersUsed + count < kSamplerHeap)
 		{
 			m_samplersUsed += count;
 			return false;
@@ -1034,7 +1133,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		const bool open = m_pass != nullptr;
 		endPass();
 		if (m_cmd)
-			SDL_SubmitGPUCommandBuffer(m_cmd);
+			submit(m_cmd);
 		m_cmd = nullptr;
 		commands();
 		m_samplersUsed = count;
@@ -1146,6 +1245,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		const uint32_t block = SDL_GPUTextureFormatTexelBlockSize(format);
 		const uint32_t side = SDL_CalculateGPUTextureFormatSize(format, 4, 1, 1) == block ? 4 : 1; // (compressed: blocks of 4 x 4)
 		Rows r;
+		r.side = side;
 		r.count = (height + side - 1) / side;
 		r.bytes = (width + side - 1) / side * block;
 		r.pitch = (r.bytes + m_rowAlign - 1) / m_rowAlign * m_rowAlign;
@@ -1164,7 +1264,11 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		endPass();
 		SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands());
 		const SDL_GPUTextureTransferInfo src{ at.transfer_buffer, at.offset, rows.pixels, 0 };
-		const SDL_GPUTextureRegion dst{ texture, mip, layer, x, y, 0, w, h, 1 };
+		// (D3D12 wants whole blocks of a compressed picture, of its 2 x 2 and 1 x 1 sizes too, or it refuses the
+		// frame with all that was sent in it: a black map and letters missing, on Windows 10. SDL sees to it
+		// itself from 3.4.24, libsdl-org/SDL#15348; Vulkan and Metal want the picture's own size.)
+		const uint32_t side = m_rowAlign > 1 ? rows.side : 1;
+		const SDL_GPUTextureRegion dst{ texture, mip, layer, x, y, 0, (w + side - 1) / side * side, (h + side - 1) / side * side, 1 };
 		SDL_UploadToGPUTexture(copy, &src, &dst, false);
 		SDL_EndGPUCopyPass(copy);
 	}
@@ -1232,6 +1336,9 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		ci.height = height;
 		ci.layer_count_or_depth = layers;
 		ci.num_levels = mips;
+		const bool wide = format == TextureFormat::RGBA16 && m_wideRgba16;
+		if (wide)
+			ci.format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
 		SDL_GPUTexture* texture = SDL_CreateGPUTexture(m_device, &ci);
 		if (!texture)
 			return nullptr;
@@ -1244,8 +1351,8 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		{
 			const uint32_t mip = uint32_t(i % mips);
 			const uint32_t w = std::max(width >> mip, 1u), h = std::max(height >> mip, 1u);
-			if (const Rows rows = rowsOf(ci.format, w, h); subresources[i].size() >= size_t(rows.bytes) * rows.count)
-				upload(texture, uint32_t(i / mips), mip, 0, 0, w, h, ci.format, subresources[i].data());
+			if (const Rows rows = rowsOf(toSdl(format), w, h); subresources[i].size() >= size_t(rows.bytes) * rows.count)
+				updateTexture(*image, uint32_t(i / mips), mip, 0, 0, w, h, subresources[i].data());
 		}
 		return image;
 	}
@@ -1254,6 +1361,15 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 	{
 		if (width == 0 || height == 0)
 			return;
+		if (image.format == TextureFormat::RGBA16 && m_wideRgba16)
+		{
+			// (the shaders read the same numbers: v / 65535 comes back as v in a float)
+			const uint16_t* const from = static_cast<const uint16_t*>(pixels);
+			std::vector<float> wide(size_t(width) * height * 4);
+			std::transform(from, from + wide.size(), wide.begin(), [](uint16_t v) { return float(v) / 65535.0f; });
+			upload(image.texture, layer, mip, x, y, width, height, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, wide.data());
+			return;
+		}
 		upload(image.texture, layer, mip, x, y, width, height, toSdl(image.format), pixels);
 	}
 
@@ -1545,17 +1661,25 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 			m_lowRes = m_lowResWanted;
 			makeSamplers();
 		}
+		if (m_sceneScaleWanted != m_sceneScale && !m_inView)
+		{
+			endPass();
+			m_sceneScale = m_sceneScaleWanted;
+			createSceneTargets();
+			createSampleTargets();
+		}
 		if (m_samplesWanted != m_samplesAsked && !m_inView)
 		{
 			// (as many as asked for, or the device's most)
 			m_samplesAsked = m_samples = m_samplesWanted;
 			createSampleTargets();
 		}
+		m_inScene = true;
 		m_camera = camera;
 		m_deferred.clear();
 		m_deferredWorlds.clear();
 		m_deferredMaterials.clear();
-		m_target = { m_color->texture, m_depth->texture, m_width, m_height };
+		m_target = mainTarget();
 		m_clearColor = m_clearDepth = true;
 		m_clear[0] = clearColor.x, m_clear[1] = clearColor.y, m_clear[2] = clearColor.z, m_clear[3] = 1;
 		uploadFrameConstants();
@@ -1584,6 +1708,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		fc.ambientLight = { m_sun.ambient.x, m_sun.ambient.y, m_sun.ambient.z };
 		writeUnitLight(fc);
 		fc.eyePos = { eye.x, eye.y, eye.z };
+		fc.wasVisible = m_wasVisible;
 		// (none on the globe: its far side and limb are as bright as its middle, seen in Wine)
 		fc.fogDistance = globe() || !m_distanceFog ? 0 : camera.distance;
 		fc.globe = { m_globe[0], m_globe[1], m_globe[2], m_globe[3] };
@@ -1977,7 +2102,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		pass(); // (an inset with nothing drawn is still cleared)
 		endPass();
 		m_camera = m_frameCamera;
-		m_target = { m_color->texture, m_depth->texture, m_width, m_height };
+		m_target = mainTarget();
 		uploadFrameConstants();
 	}
 
@@ -2051,7 +2176,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		endPass();
 		m_inView = false;
 		m_fixedLit = false;
-		m_target = { m_color->texture, m_depth->texture, m_width, m_height };
+		m_target = mainTarget();
 		uploadFrameConstants();
 	}
 
@@ -2131,6 +2256,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 		const uint32_t bytes = uint32_t(vertices.size_bytes());
 		if (!m_overlayVb || m_overlayVb->size < bytes)
 			m_overlayVb = createBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, nullptr, std::max(bytes * 2, 256u * 1024));
+		endScene(); // (the interface at the window's own pixels)
 		upload(m_overlayVb->buffer, 0, vertices.data(), bytes);
 		pass();
 		PipelineKey key;
@@ -2176,6 +2302,7 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 
 	void Renderer::present()
 	{
+		endScene();
 		if (m_clearColor || m_clearDepth)
 			pass();
 		endPass();
@@ -2193,25 +2320,34 @@ float4 PSBlurVRecombine(Out p) : SV_Target
 			SDL_BlitGPUTexture(cmd, &blit);
 		}
 		if (swapchain)
+			submit(cmd);
+		else
 		{
-			SDL_SubmitGPUCommandBuffer(cmd);
-			return;
+			// (no window, or one that is minimised: nothing waits for the screen then, and pictures sent
+			// faster than the card draws them pile up until it has no room for more, which ended the
+			// program on D3D12. Two on the way at most.)
+			if (SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd))
+				m_unshown.push_back(fence);
+			else
+				refused();
+			while (m_unshown.size() > 2)
+			{
+				SDL_WaitForGPUFences(m_device, true, &m_unshown.front(), 1);
+				SDL_ReleaseGPUFence(m_device, m_unshown.front());
+				m_unshown.pop_front();
+			}
 		}
-		// (no window, or one that is minimised: nothing waits for the screen then, and pictures sent
-		// faster than the card draws them pile up until it has no room for more, which ended the
-		// program on D3D12. Two on the way at most.)
-		if (SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd))
-			m_unshown.push_back(fence);
-		while (m_unshown.size() > 2)
-		{
-			SDL_WaitForGPUFences(m_device, true, &m_unshown.front(), 1);
-			SDL_ReleaseGPUFence(m_device, m_unshown.front());
-			m_unshown.pop_front();
-		}
+#ifdef __EMSCRIPTEN__
+		// The browser shows the frame (and delivers input) only once the page's code returns to it: suspended here through JSPI,
+		// until the screen takes the next one.
+		if (m_window)
+			waitForScreen();
+#endif
 	}
 
 	std::vector<uint8_t> Renderer::readback(uint32_t& width, uint32_t& height)
 	{
+		endScene();
 		if (m_clearColor || m_clearDepth)
 			pass();
 		endPass();

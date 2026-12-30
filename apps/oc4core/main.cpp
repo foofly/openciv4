@@ -13,7 +13,8 @@
 // A new game's setup beyond the world: --option turns a game option on (=0: off; else the
 // XML's default), --victories the only victory conditions (else all), --map-option sets the
 // map script's option N to its value V (both from 0), --slot changes a player slot (0 the
-// human's, the others AI; an empty part is random, the team its own), --advanced-start-points
+// human's, the others AI; an empty part is random, the team its own; with 0=ai every player is
+// an AI, and --play watches them: Watch.h, oc4watch.py), --advanced-start-points
 // the points of Advanced Start (when it is on; else 600, as the original's). The prefixes
 // GAMEOPTION_, VICTORY_, CIVILIZATION_ and LEADER_ may be left out. The menu's new game
 // takes those the menu does not choose.
@@ -54,6 +55,7 @@
 // script and lets the AI play N turns.
 
 #include "AutoEndTurn.h"
+#include "WindowsArgs.h"
 #include "AutoSaveStem.h"
 #include "CrashHandler.h"
 #include "EngineClasses.h"
@@ -107,7 +109,9 @@
 #include <windows.h>
 #include <fstream>
 #include <shlobj.h>
-#ifndef _WIN32
+#ifdef __EMSCRIPTEN__
+#include <emscripten/em_asm.h>
+#elif !defined(_WIN32)
 #include <spawn.h>
 #include <unistd.h>
 extern char** environ;
@@ -508,6 +512,8 @@ namespace
 			o.civ4Root = findCiv4(hint);
 		if (o.civ4Root.empty() && o.installMod.empty())
 			throw std::runtime_error("Beyond the Sword not found: pass --civ4 <folder with Assets, Warlords, Beyond the Sword> or set OC4_CIV4_DIR" + (hint.empty() ? std::string() : ". " + hint));
+		if (const auto first = o.game.slots.find(0); o.hostPort && first != o.game.slots.end() && first->second.status == host::SlotSetting::Status::AI)
+			throw std::runtime_error("--slot 0=ai (watching the AI play) is for a single player game, not with --host");
 		// The engine works in the Beyond the Sword folder: resolve command line paths first.
 		for (fs::path* p : { &o.civ4Root, &o.pythonHome, &o.logDir, &o.probeSave, &o.load, &o.save, &o.exec, &o.execFirst, &o.profileOut, &o.screenshot })
 			if (!p->empty())
@@ -1178,6 +1184,12 @@ namespace
 					std::printf("  key %u: the debug mode's\n", k.key);
 				return;
 			}
+			// Ctrl+Shift+X, no key of the game's (as in BUG's and other mods' AI AutoPlay): the AI plays for the player.
+			if (k.key == 'X' && k.ctrl && k.shift && !k.alt && !screenHolds && !ui.worldBuilder())
+			{
+				screens.watchKey();
+				return;
+			}
 			// The numpad's digits move the selected units a plot that way, as the original's do (its
 			// engine's own keys, no action's hotkey; the gamepad's stick flicked sends them, PadMap.h).
 			if (!screenHolds && !k.shift && !k.ctrl && !k.alt && k.key > render::key::Numpad0 && k.key <= render::key::Numpad9 && k.key != render::key::Numpad0 + 5)
@@ -1231,7 +1243,7 @@ namespace
 		const auto updateActions = [&](CvPlayerAI& player) {
 			std::vector<std::pair<int, int>> order; // (order priority, action)
 			const CvUnit* head = ui.getHeadSelectedUnit();
-			if (player.isTurnActive() && !ui.shownPopup() && ui.getInterfaceMode() == INTERFACEMODE_SELECTION && head && head->getOwner() == player.getID())
+			if (player.isTurnActive() && !utility.watch().on() && !ui.shownPopup() && ui.getInterfaceMode() == INTERFACEMODE_SELECTION && head && head->getOwner() == player.getID())
 				for (int i = 0; i < GC.getNumActionInfos(); ++i)
 				{
 					const CvActionInfo& a = GC.getActionInfo(i);
@@ -1258,7 +1270,8 @@ namespace
 		// A game played by hand is saved as the original saves it, or openciv4's own way
 		// (AutoSaves.h, the options' OpenCiv4 tab); a scripted game is not.
 		if (opt.viewSeconds <= 0)
-			utility.engine().onAutoSave = [&session, &game, &ui, &engine = utility.engine()](bool initial) {
+			utility.engine().onAutoSave = [&session, &game, &ui, &utility, &engine = utility.engine()](bool initial) {
+				const host::Utility::PlayersSlot slot(utility); // (named after the player's civilization)
 				const host::AutoSaveSettings how = engine.autoSave.get();
 				const int turn = game.getGameTurn();
 				if (!host::autoSaveDue(how, turn, initial))
@@ -1359,7 +1372,7 @@ namespace
 		};
 		utility.session.save = [&](SaveGameTypes) {
 			// (named as the original names one: the leader and the date)
-			const CvPlayerAI& p = CvPlayerAI::getPlayerNonInl(game.getActivePlayer());
+			const CvPlayerAI& p = CvPlayerAI::getPlayerNonInl(utility.seat());
 			CvWString date; // ("BC-4000", the game's date as saves name it)
 			CvGameTextMgr::GetInstance().setYearStr(date, game.getGameTurn(), true, game.getCalendar(), GC.getDefineINT("START_YEAR"), game.getGameSpeedType());
 			std::string name = host::gameText(p.getName()) + " " + host::gameText(date.c_str());
@@ -1392,6 +1405,12 @@ namespace
 		// (development: OC4_SHOT_EVERY=s with --screenshot saves a frame each s seconds beside it, <name>_<n>.png)
 		const double shotEvery = std::getenv("OC4_SHOT_EVERY") && !opt.screenshot.empty() ? std::atof(std::getenv("OC4_SHOT_EVERY")) : 0;
 		int shots = 0;
+		// Whether it is the player's turn, and whether the game goes on by itself (the others' turns, or
+		// everyone's while the AI plays for the player).
+		const auto mine = [&utility](const CvPlayerAI& p) { return p.isTurnActive() && !utility.watch().on(); };
+		const auto othersMove = [&utility, &game] {
+			return utility.watch().on() ? utility.watch().runs() : !CvPlayerAI::getPlayerNonInl(game.getActivePlayer()).isTurnActive();
+		};
 		while (!leave && window.pump() && (opt.viewSeconds <= 0 || std::chrono::duration<double>(Clock::now() - start).count() < opt.viewSeconds))
 		{
 			++frames;
@@ -1446,7 +1465,9 @@ namespace
 			CvPlayerAI& player = CvPlayerAI::getPlayerNonInl(me);
 			if (me != NO_PLAYER && player.getCurrentEra() != NO_ERA)
 				era = GC.getEraInfo(player.getCurrentEra()).getType();
-			if (player.isTurnActive())
+			// (while the AI plays for the player no turn is the player's: they watch, as while the others move)
+			utility.watchLiving();
+			if (mine(player))
 			{
 				if (preparedTurn != game.getGameTurn())
 				{
@@ -1513,14 +1534,15 @@ namespace
 					else if (ui.getCycleSelectionCounter() == 0 && !ui.getHeadSelectedUnit() && !ui.getHeadSelectedCity() && player.isTurnActive() &&
 						!ui.worldBuilder() && !ui.isDiploOrPopupWaiting() && !keptAttacker && !ui.isCityScreenUp())
 						game.updateSelectionList();
-					if (!ui.isDiploOrPopupWaiting())
+					// (no end of turn in Advanced Start: the original asks for none there, seen on Windows)
+					if (!ui.isDiploOrPopupWaiting() && !ui.isInAdvancedStart())
 						game.updateTestEndTurn();
 					// Ending idle turns (the option): the "press Enter" lasting, nothing up over the map.
 					const host::AutoEndTurnView idle{
 						.on = utility.autoEndTurn(),
 						.turnActive = player.isTurnActive(),
 						.endTurnMessage = ui.isEndTurnMessage(),
-						.blocked = ui.isDiploOrPopupWaiting() || ui.shownPopup() || ui.isCitySelection() || screens.menuUp() || game.isHotSeat() || game.isPbem(),
+						.blocked = ui.isInAdvancedStart() || ui.isDiploOrPopupWaiting() || ui.shownPopup() || ui.isCitySelection() || screens.menuUp() || game.isHotSeat() || game.isPbem(),
 						.turn = game.getGameTurn(),
 						.inputs = window.inputCount(),
 					};
@@ -1541,7 +1563,8 @@ namespace
 			}
 			// The game over (won, lost: the player's turns are no more): its popups all the same,
 			// the defeat or victory, the replay, one more turn or the main menu.
-			else if (game.getGameState() == GAMESTATE_OVER || (me != NO_PLAYER && !player.isAlive()))
+			// (and while the player watches the AI play: the game's menu)
+			else if (game.getGameState() == GAMESTATE_OVER || (me != NO_PLAYER && !player.isAlive()) || utility.watch().on())
 			{
 				if (const auto now = Clock::now(); now - ticked > std::chrono::milliseconds(150))
 				{
@@ -1621,7 +1644,7 @@ namespace
 				((script.front() == '?' || script.front() == '<' || script.front() == '!' || script.front() == ';') && script.size() > 1 && script[1] != '{'); };
 			if (!script.empty() && !onPopup() && ui.shownPopup() && Clock::now() - typed > std::chrono::milliseconds(1500))
 				script.insert(0, "#0");
-			if (const auto now = Clock::now(); (player.isTurnActive() || (script.starts_with('|') && script.size() > 1)) && !script.empty() &&
+			if (const auto now = Clock::now(); (player.isTurnActive() || utility.watch().on() || (script.starts_with('|') && script.size() > 1)) && !script.empty() &&
 				now - typed > std::chrono::milliseconds(400) &&
 				(onPopup() || script.front() == '|' || !ui.shownPopup())) // (the rest waits for the popup's answer)
 			{
@@ -1850,9 +1873,9 @@ namespace
 					changed = true;
 				}
 			}
-			window.setWorldBuilder(ui.worldBuilder());
-			// (CvMainInterface.updateHelpStrings: none with INTERFACE_HIDE_ALL)
-			window.setHelpHidden(ui.getShowInterface() == INTERFACE_HIDE_ALL);
+			window.setWorldBuilder(ui.worldBuilder() && !ui.isInAdvancedStart()); // (the fog stays in Advanced Start)
+			// (CvMainInterface.updateHelpStrings: none with INTERFACE_HIDE_ALL; none in the WorldBuilder either, seen in Wine)
+			window.setHelpHidden(ui.getShowInterface() == INTERFACE_HIDE_ALL || ui.getShowInterface() == INTERFACE_MINIMAP_ONLY);
 			window.setTalking(utility.diplomacy().active());
 			std::vector<std::pair<int, int>> selectedCities;
 			for (CLLNode<IDInfo>* n = ui.headSelectedCitiesNode(); n; n = ui.nextSelectedCitiesNode(n))
@@ -1903,6 +1926,33 @@ namespace
 			}
 			// (while the others move, the map takes no clicks, as the original's: no city screen, no
 			// selection and no orders then, seen in Wine)
+			// (who watches the AI play looks into any city they see, with a double click: as its own player
+			// sees it, and nothing they click in it is done)
+			if (utility.watch().on())
+			{
+				for (const auto& click : clicks)
+				{
+					CvPlot* plot = GC.getMap().plot(click.x, click.y);
+					if (!plot)
+						continue;
+					changed = true;
+					if (CvCity* city = ui.isCityScreenUp() ? ui.getHeadSelectedCity() : nullptr)
+					{
+						if (click.twice)
+							game.handleCityScreenPlotDoublePicked(city, plot, false, false, false);
+						else if (!click.right)
+							game.handleCityScreenPlotPicked(city, plot, false, false, false);
+					}
+					else if (CvCity* city = plot->getPlotCity(); click.twice && city && city->isRevealed(game.getActiveTeam(), true))
+					{
+						if (utility.viewAs(city->getOwner()))
+							ui.selectCity(city, true);
+					}
+					else if (!click.right && (opt.lookX < 0 || opt.viewSeconds <= 0))
+						window.centerOn(plot->getX(), plot->getY());
+				}
+				clicks.clear();
+			}
 			if (!player.isTurnActive() && !ui.worldBuilder() && !clicks.empty())
 			{
 				if (log)
@@ -2103,7 +2153,15 @@ namespace
 			}
 			for (const auto& key : window.takeKeys())
 			{
-				if (player.isTurnActive() || utility.diplomacy().active())
+				// (Ctrl+Shift+X while the AI plays for the player: theirs again. Esc is the game's menu then too, and
+				// in a city's screen the next one's arrows)
+				if (utility.watch().on() && key.key == 'X' && key.ctrl && key.shift && !key.alt)
+					screens.watchKey();
+				// (Enter is the end turn button's then too: one turn, not under a screen or a menu)
+				else if (utility.watch().on() && key.key == render::key::Return && !key.ctrl && !key.alt && !ui.isCityScreenUp() && !ui.isDiploOrPopupWaiting() && !screens.holdsInput())
+					utility.watch().step();
+				else if (utility.watch().on() ? key.key == render::key::Escape || (ui.isCityScreenUp() && (key.key == render::key::Return || key.key == render::key::Left ||
+						 key.key == render::key::Right)) : player.isTurnActive() || utility.diplomacy().active())
 					press(key);
 				// (out of its turn Esc still closes the screen on top: an advisor opened while the
 				// others move)
@@ -2132,7 +2190,7 @@ namespace
 			// The go-to modes (G, a worker's road to there: Alt+R, ...: those the XML marks bGotoPlot)
 			// show it for the plot under the mouse without the button, as the original does. (none in
 			// the WorldBuilder, where the right button takes away what is on a plot)
-			const bool playing = player.isTurnActive() && !ui.worldBuilder();
+			const bool playing = mine(player) && !ui.worldBuilder();
 			const InterfaceModeTypes pathMode = ui.getInterfaceMode();
 			window.setGoingTo(playing && pathMode > NO_INTERFACEMODE && pathMode < NUM_INTERFACEMODE_TYPES && GC.getInterfaceModeInfo(pathMode).getGotoPlot() &&
 				pathHead && pathHead->getOwner() == me);
@@ -2319,7 +2377,7 @@ namespace
 			// (a battle shown: the game goes on a battle slice at a time, as its animation)
 			// A dedicated server owns progress even while this player's dialogs or animations wait.
 			// Keep consuming its frames when our turn ends, diplomacy opens, or the game is over.
-			if (host::Net::get().pitboss() || (player.isTurnActive() && !host::Entities::battleWait() && !ui.worldBuilder()))
+			if (host::Net::get().pitboss() || (mine(player) && !host::Entities::battleWait() && (!ui.worldBuilder() || ui.isInAdvancedStart())))
 			{
 				worker.start([&session] { session.update(); });
 				if (!worker.finishWithin(std::chrono::milliseconds(20)))
@@ -2411,7 +2469,7 @@ namespace
 					sounds.setTerritoryMusic(territoryMusicHere());
 				}
 				std::string state = game.getGameState() == GAMESTATE_OVER ? "the game is over" : !player.isAlive() ? "you have been defeated"
-					: !player.isTurnActive() ? "the other civilizations move" : ui.isEndTurnMessage() ? "press Enter to end the turn" : "your turn";
+					: utility.watch().on() ? (utility.watch().paused() ? "the AI plays: paused" : "the AI plays") : !player.isTurnActive() ? "the other civilizations move" : ui.isEndTurnMessage() ? "press Enter to end the turn" : "your turn";
 				if (const InterfaceModeTypes mode = ui.getInterfaceMode(); mode != INTERFACEMODE_SELECTION && mode != NO_INTERFACEMODE)
 					state = host::gameText(GC.getInterfaceModeInfo(mode).getDescription()) + ": click the plot (right click, Esc: cancel)";
 				if (const host::Net& net = host::Net::get(); net.active())
@@ -2436,7 +2494,10 @@ namespace
 			// its updates, however long), then the map is captured again.
 			// (a leader talking to the player holds them until the talk is over, as the original's; not
 			// in a multiplayer game, where every player's game waits for this one's frames)
-			if (!host::Net::get().pitboss() && !CvPlayerAI::getPlayerNonInl(game.getActivePlayer()).isTurnActive() && game.getGameState() != GAMESTATE_OVER &&
+			// (the AI in the player's place: all of them, unless it is paused or something is up that the player
+			// reads: a screen, a city, the game's menu)
+			if (!host::Net::get().pitboss() && othersMove() && (!utility.watch().on() || (!ui.isDiploOrPopupWaiting() && !ui.isCityScreenUp() && !ui.worldBuilder() && !screens.holdsInput())) &&
+				game.getGameState() != GAMESTATE_OVER &&
 				(!utility.diplomacy().active() || host::Net::get().active()))
 			{
 				// (a move shown: the next update a slice after the last, the window live meanwhile)
@@ -2445,7 +2506,7 @@ namespace
 					window.setBusy(true);
 					const auto slice = utility.quickEnemyMoves() ? kQuickShownMoveSlice : kShownMoveSlice;
 					host::Entities::setQuickShownMoves(utility.quickEnemyMoves());
-					worker.start([&session, &game, &nextShownMoveUpdate, slice] {
+					worker.start([&session, &game, &nextShownMoveUpdate, &othersMove, slice] {
 						const auto until = Clock::now() + std::chrono::milliseconds(100);
 						do
 							if (host::Entities::battleWait())
@@ -2461,7 +2522,7 @@ namespace
 									break;
 								}
 							}
-						while (!CvPlayerAI::getPlayerNonInl(game.getActivePlayer()).isTurnActive() && Clock::now() < until &&
+						while (othersMove() && Clock::now() < until &&
 							game.getGameState() != GAMESTATE_OVER);
 					});
 				}
@@ -2680,7 +2741,7 @@ namespace
 		const std::wstring exe = program.wstring();
 		std::wstring line = L"\"" + exe + L"\"";
 		for (const std::wstring& a : args)
-			line += L" \"" + a + L"\"";
+			line += L" " + host::quotedForWindows(a);
 		STARTUPINFOW si{ sizeof(si) };
 		PROCESS_INFORMATION pi{};
 		std::wprintf(L"\nstarting again: %s\n", line.c_str());
@@ -2689,6 +2750,11 @@ namespace
 			CloseHandle(pi.hThread);
 			CloseHandle(pi.hProcess);
 		}
+#elif defined(__EMSCRIPTEN__)
+		std::string lines;
+		for (const std::wstring& a : args)
+			lines += (lines.empty() ? "" : "\n") + fs::path(a).string();
+		EM_ASM({ Module['startAgain']?.(UTF8ToString($0).split('\n')); }, lines.c_str());
 #else
 		std::error_code ec;
 		fs::current_path(startDir, ec);
@@ -2745,7 +2811,7 @@ namespace
 		if (const fs::path documents = documentsFolder(); !documents.empty())
 		{
 			const fs::path bts = documents / L"My Games" / L"Beyond the Sword" / L"Saves";
-			saveFolders = { { bts / L"single", "single" }, { bts / L"single" / L"auto", "auto" }, { bts / L"multi", "multi" },
+			saveFolders = { { bts / L"single", "single" }, { bts / L"single" / L"auto", "auto" }, { bts / L"single" / L"quick", "quick" }, { bts / L"multi", "multi" },
 				{ documents / L"My Games" / L"openciv4" / L"Saves" / L"auto", "openciv4 auto" } };
 		}
 		if (opt.uiScale >= 0)
@@ -2869,7 +2935,7 @@ namespace
 		const double captureMs = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 		const auto focus = opt.lookX >= 0 ? std::pair{ opt.lookX, opt.lookY } : capture.focus();
 		const auto t1 = Clock::now();
-		window.setMap(first, focus.first, focus.second);
+		window.setMap(first, focus.first, focus.second, true);
 		if (focus.first >= 0)
 			window.lookAt(focus.first, focus.second, opt.lookDistance);
 		std::printf("\nmap view: %dx%d plots of %.0f, %zu unit stacks, %zu cities, %zu models (read %.0f ms, built %.0f ms), looking at %d,%d\n",
@@ -3210,9 +3276,9 @@ int wmain(int argc, wchar_t** argv)
 			"    gc.getNumUnitInfos(), gc.getNumBuildingInfos(), gc.getNumTechInfos(), gc.getNumCivilizationInfos(),\n"
 			"    gc.getNumLeaderHeadInfos(), gc.getNumPromotionInfos(), gc.getNumTerrainInfos(), gc.getNumEventInfos())\n"
 			"u = gc.getUnitInfo(gc.getInfoTypeForString('UNIT_WARRIOR'))\n"
-			"print >>out, '  UNIT_WARRIOR: %s, \"%s\", strength %d, cost %d' % (u.getType(), u.getDescription(), u.getCombat(), u.getProductionCost())\n"
+			"print >>out, '  UNIT_WARRIOR: %s, \"%s\", strength %d, cost %d' % (u.getType(), u.getDescription().encode('utf-8'), u.getCombat(), u.getProductionCost())\n"
 			"t = gc.getTechInfo(gc.getInfoTypeForString('TECH_BRONZE_WORKING'))\n"
-			"print >>out, '  TECH_BRONZE_WORKING: \"%s\", cost %d, era %s' % (t.getDescription(), t.getResearchCost(), gc.getEraInfo(t.getEra()).getType())\n"
+			"print >>out, '  TECH_BRONZE_WORKING: \"%s\", cost %d, era %s' % (t.getDescription().encode('utf-8'), t.getResearchCost(), gc.getEraInfo(t.getEra()).getType())\n"
 			"print >>out, '  enums: %s = %d, %r' % (cpe.UnitAITypes.UNITAI_ATTACK, cpe.UnitAITypes.UNITAI_ATTACK, cpe.DomainTypes.DOMAIN_SEA)\n"
 			"c = gc.getCivilizationInfo(gc.getInfoTypeForString('CIVILIZATION_AMERICA'))\n"
 			"print >>out, '  audio script ids: America select %d, action %d' % (c.getSelectionSoundScriptId(), c.getActionSoundScriptId())\n"
